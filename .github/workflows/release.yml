@@ -1,0 +1,41 @@
+name: Release
+
+# v で始まるタグ (例: v2.3.0) を push すると、Windows でビルドして GitHub の Release を作る。
+# リリースノートは docs/releases/<タグ>.md に置く (無ければ失敗させる)。
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $tag) { throw "タグ $tag と Cargo.toml の version ($version) が一致しません" }
+          if (-not (Test-Path "docs/releases/$tag.md")) { throw "リリースノート docs/releases/$tag.md がありません" }
+      - name: Run tests
+        run: cargo test --all-targets --all-features
+      - name: Build release
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path target/release/LaunchPanel.exe -DestinationPath "LaunchPanel-${{ github.ref_name }}.zip"
+      - name: Create release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag "LaunchPanel-$tag.zip" --title $tag --notes-file "docs/releases/$tag.md" --verify-tag
