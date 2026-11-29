@@ -1,12 +1,15 @@
 name: Release
 
-# v で始まるタグ (例: v2.3.0) を push すると、Windows でビルドして GitHub の Release を作る。
+# 次のどちらかで、Windows でビルドして GitHub の Release を作る。
+# - v で始まるタグ (例: v2.3.0) を push する
+# - Actions の画面から master で手動実行する (Cargo.toml の version から v<version> のタグを作る)
 # リリースノートは docs/releases/<タグ>.md に置く (無ければ失敗させる)。
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -21,21 +24,27 @@ jobs:
       - name: Check version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("v$version" -ne $tag) { throw "タグ $tag と Cargo.toml の version ($version) が一致しません" }
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            if ("${{ github.ref }}" -ne "refs/heads/master") { throw "手動実行は master でのみ行えます (${{ github.ref }})" }
+            $tag = "v$version"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            if ("v$version" -ne $tag) { throw "タグ $tag と Cargo.toml の version ($version) が一致しません" }
+          }
           if (-not (Test-Path "docs/releases/$tag.md")) { throw "リリースノート docs/releases/$tag.md がありません" }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Run tests
         run: cargo test --all-targets --all-features
       - name: Build release
         run: cargo build --release
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target/release/LaunchPanel.exe -DestinationPath "LaunchPanel-${{ github.ref_name }}.zip"
+        run: Compress-Archive -Path target/release/LaunchPanel.exe -DestinationPath "LaunchPanel-$env:TAG.zip"
       - name: Create release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+        # タグが無ければ (手動実行) このコミットに作る。同じ Release が既にあれば失敗する
         run: |
-          $tag = "${{ github.ref_name }}"
-          gh release create $tag "LaunchPanel-$tag.zip" --title $tag --notes-file "docs/releases/$tag.md" --verify-tag
+          gh release create $env:TAG "LaunchPanel-$env:TAG.zip" --title $env:TAG --notes-file "docs/releases/$env:TAG.md" --target "${{ github.sha }}"
