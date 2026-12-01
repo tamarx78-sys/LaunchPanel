@@ -49,6 +49,52 @@ pub fn cells(item_count: usize, columns: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// 高さ `area_h` に収まる行数 (最低 1)。`row_h` は行の間隔、`last_h` は最後の行に要る高さ
+/// (行の間の余白を除いたボタンの下端まで)。
+pub fn rows_fit(area_h: f32, row_h: f32, last_h: f32) -> usize {
+    if !area_h.is_finite() || row_h <= 0.0 || area_h < last_h {
+        return 1;
+    }
+    // 小数座標の丸めで 1 行減らないよう、わずかに余裕を見る
+    ((area_h - last_h + 0.01) / row_h).floor() as usize + 1
+}
+
+/// ページ分割。全件が `full_h` に収まれば 1 ページ、収まらなければページ切替の表示分を
+/// 除いた `paged_h` で 1 ページの件数を決める。戻り値は (1 ページの件数, ページ数)。
+/// `paged_h` ≤ `full_h` なので、分割するかどうかの判定はページ切替の表示の有無で揺れない。
+pub fn paginate(
+    item_count: usize,
+    columns: usize,
+    full_h: f32,
+    paged_h: f32,
+    row_h: f32,
+    last_h: f32,
+) -> (usize, usize) {
+    let columns = columns.max(1);
+    let full = columns * rows_fit(full_h, row_h, last_h);
+    if item_count <= full {
+        return (full, 1);
+    }
+    let per_page = columns * rows_fit(paged_h, row_h, last_h);
+    (per_page, item_count.div_ceil(per_page))
+}
+
+/// 配列上の位置から (ページ, 列, 行) を求める。各ページの中は [`cells`] と同じく
+/// 左列の上から下へ、次に右の列へ並べる。最後のページも列数は変えない (ボタンの大きさを保つ)。
+pub fn page_cells(
+    item_count: usize,
+    per_page: usize,
+    columns: usize,
+) -> Vec<(usize, usize, usize)> {
+    let per_page = per_page.max(1);
+    (0..item_count.div_ceil(per_page))
+        .flat_map(|p| {
+            let n = per_page.min(item_count - p * per_page);
+            cells(n, columns).into_iter().map(move |(c, r)| (p, c, r))
+        })
+        .collect()
+}
+
 /// 正方形ボタンの中身の配置 (ボタン左上からの相対座標、DIP)。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileParts {
@@ -122,6 +168,34 @@ mod tests {
         assert_eq!(column_sizes(5, 3), vec![2, 2, 1]);
         assert_eq!(column_sizes(2, 3), vec![1, 1, 0]);
         assert_eq!(cells(5, 3), vec![(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn rows_and_pages() {
+        // 横長: 行の間隔 40、最後の行はボタンの高さ 36 だけ要る
+        assert_eq!(rows_fit(36.0, 40.0, 36.0), 1);
+        assert_eq!(rows_fit(75.9, 40.0, 36.0), 1);
+        assert_eq!(rows_fit(76.0, 40.0, 36.0), 2);
+        assert_eq!(rows_fit(10.0, 40.0, 36.0), 1);
+        assert_eq!(rows_fit(f32::NAN, 40.0, 36.0), 1);
+
+        // 3 列 × 4 行 = 12 件まで 1 ページ。超えたらページ切替の分を引いて 3 行 × 3 列 = 9 件ずつ
+        assert_eq!(paginate(12, 3, 156.0, 134.0, 40.0, 36.0), (12, 1));
+        assert_eq!(paginate(13, 3, 156.0, 134.0, 40.0, 36.0), (9, 2));
+        assert_eq!(paginate(19, 3, 156.0, 134.0, 40.0, 36.0), (9, 3));
+        assert_eq!(paginate(0, 3, 156.0, 134.0, 40.0, 36.0), (12, 1));
+    }
+
+    #[test]
+    fn page_cells_keep_columns() {
+        // 1 ページ 4 件 (2 列 × 2 行)、5 件目は次のページの左上
+        assert_eq!(
+            page_cells(5, 4, 2),
+            vec![(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0)]
+        );
+        // 最後のページの件数が少なくても列数は同じで、各ページ内は縦方向に並べる
+        assert_eq!(page_cells(7, 4, 2)[4..], [(1, 0, 0), (1, 0, 1), (1, 1, 0)]);
+        assert!(page_cells(0, 4, 2).is_empty());
     }
 
     #[test]

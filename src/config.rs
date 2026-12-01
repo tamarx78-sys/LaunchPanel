@@ -74,6 +74,8 @@ pub struct WindowSettings {
     pub button_shape: ButtonShape,
     /// 正方形ボタンの1列の基準幅。横長とは別に覚える (形を切り替えても互いの値を保つ)
     pub square_width: f64,
+    /// 呼び出し時に前回のページを表示する (false なら常に 1 ページ目)
+    pub remember_page: bool,
     /// 実ウィンドウの内側幅・高さ (DIP)。未保存なら None
     pub inner_width: Option<f64>,
     pub inner_height: Option<f64>,
@@ -87,6 +89,7 @@ impl Default for WindowSettings {
             width: DEFAULT_COLUMN_WIDTH,
             button_shape: ButtonShape::Wide,
             square_width: DEFAULT_SQUARE_WIDTH,
+            remember_page: false,
             inner_width: None,
             inner_height: None,
             shadow: true,
@@ -310,6 +313,7 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         if let Some(width) = number(w.get("square_width")) {
             s.window.square_width = width.clamp(MIN_SQUARE_WIDTH, MAX_SQUARE_WIDTH);
         }
+        s.window.remember_page = boolean(w.get("remember_page")).unwrap_or(false);
         s.window.inner_width = number(w.get("inner_width")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.inner_height = number(w.get("inner_height")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.shadow = boolean(w.get("shadow")).unwrap_or(true);
@@ -425,6 +429,7 @@ pub fn serialize(config: &Config) -> String {
     window.insert("width".into(), json!(s.window.width));
     window.insert("button_shape".into(), json!(s.window.button_shape.as_str()));
     window.insert("square_width".into(), json!(s.window.square_width));
+    window.insert("remember_page".into(), json!(s.window.remember_page));
     if let Some(w) = s.window.inner_width {
         window.insert("inner_width".into(), json!(w));
     }
@@ -572,6 +577,7 @@ mod tests {
             width: 300.0,
             button_shape: ButtonShape::Square,
             square_width: 120.0,
+            remember_page: true,
             inner_width: Some(600.0),
             inner_height: Some(450.0),
             shadow: false,
@@ -625,6 +631,7 @@ mod tests {
         assert_eq!(c.settings.window.width, 250.0);
         assert_eq!(c.settings.window.button_shape, ButtonShape::Wide);
         assert_eq!(c.settings.window.square_width, DEFAULT_SQUARE_WIDTH);
+        assert!(!c.settings.window.remember_page);
         assert_eq!(c.settings.window.column_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_height(), 600.0);

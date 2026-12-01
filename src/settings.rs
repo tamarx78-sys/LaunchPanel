@@ -103,6 +103,8 @@ enum T {
     BackdropKind(usize),
     /// ボタンの形 (0 = 横長、1 = 正方形)
     Shape(usize),
+    /// 呼び出し時のページ (0 = 1 ページ目、1 = 前回のページ)
+    ShowPage(usize),
     Blur,
     Tint,
     /// ボタンの背景色 (0 = 標準、1～5 = グループの色)
@@ -315,6 +317,22 @@ impl SettingsDialog {
         }
         y += ROW;
         row(&mut l, &mut y, "1列の幅", T::ColumnWidth, 160.0, CTRL_H);
+        l.texts.push((
+            "呼び出し時のページ".into(),
+            Rect::new(MARGIN, y, cw, ROW),
+            ui::pal().text,
+            TextStyle::Label,
+        ));
+        let mut x = right;
+        for (i, w) in [86.0, 100.0].into_iter().enumerate().rev() {
+            x -= w;
+            l.controls.push((
+                T::ShowPage(i),
+                Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
+            ));
+            x -= 6.0;
+        }
+        y += ROW;
         row(
             &mut l,
             &mut y,
@@ -334,7 +352,7 @@ impl SettingsDialog {
             &mut l,
             &mut y,
             &format!(
-                "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {}～{}px。正方形ではボタンの高さも列幅に揃います)。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
+                "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {}～{}px。正方形ではボタンの高さも列幅に揃います)。アイテムが収まらない時はページに分かれ、ホイール・背景の左右ドラッグ・下部の矢印で切り替えます。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
                 self.draft.window.button_shape.column_width_range().0,
                 self.draft.window.button_shape.column_width_range().1,
             ),
@@ -1010,6 +1028,7 @@ impl SettingsDialog {
                 self.preview_look();
             }
             T::Shape(i) => self.draft.window.button_shape = SHAPES[i],
+            T::ShowPage(i) => self.draft.window.remember_page = i == 1,
             T::ButtonColor(i) => self.open_picker(
                 ColorTarget::Button(i),
                 anchor.unwrap_or(Rect::new(x, y, 0.0, 0.0)),
@@ -1159,6 +1178,10 @@ impl SettingsDialog {
             T::Shape(i) => {
                 let on = d.window.button_shape == SHAPES[i];
                 ui::toggle(gfx, r, ["横長", "正方形"][i], on, st);
+            }
+            T::ShowPage(i) => {
+                let on = d.window.remember_page == (i == 1);
+                ui::toggle(gfx, r, ["1ページ目", "前回のページ"][i], on, st);
             }
             T::Browse => ui::button(gfx, r, "参照...", false, st),
             T::Clear => ui::button(gfx, r, "クリア", false, st),

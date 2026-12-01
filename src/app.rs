@@ -1,7 +1,8 @@
 //! メインウィンドウ。状態・レイアウト・描画・入力処理・アニメーション。
 //!
 //! 座標は特記しない限りクライアント領域の DIP。アイテムの位置は「コンテンツ座標」
-//! (アイテム領域の左上原点、スクロール前) で持ち、描画時にスクロール量を引く。
+//! (1 ページ目のアイテム領域の左上原点。ページ p は横に p × ウィンドウ幅ずれた所に並ぶ) で持ち、
+//! 描画時に表示中の横位置 (`view_x`) を引く。
 //! アニメーションは描画のたびに目標値へ指数的に近づけ、動いている間だけ次のフレームを要求する。
 
 use std::time::{Duration, Instant};
@@ -47,6 +48,9 @@ const TIMER_FOOTER: usize = 2;
 const TIMER_WATCH: usize = 3;
 /// 前面化に失敗した時のやり直し
 const TIMER_RETRY: usize = 4;
+/// ドラッグ中にアイテム領域の左右端で止まった時のページ送り
+const TIMER_DWELL: usize = 5;
+const DWELL_MS: u32 = 450;
 const WATCH_INTERVAL_MS: u32 = 500;
 const RETRY_INTERVAL_MS: u32 = 120;
 const MAX_RETRIES: u32 = 3;
@@ -62,12 +66,22 @@ const TILE_PAD: f32 = 4.0;
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 28.0;
 const DRAG_THRESHOLD: f32 = 6.0;
-const AUTO_SCROLL_MARGIN: f32 = 24.0;
+/// ドラッグ中にページを送るアイテム領域の左右端の幅
+const DWELL_MARGIN: f32 = 24.0;
+/// ページ切替 (矢印・ページの点) の帯の高さ。複数ページの時だけアイテム領域の下に置く
+const PAGER_H: f32 = 24.0;
+/// スワイプでページを送る距離 (ウィンドウ幅に対する割合) と、素早く払った時の距離・時間
+const SWIPE_RATIO: f32 = 0.2;
+const FLICK_DISTANCE: f32 = 30.0;
+const FLICK_TIME: Duration = Duration::from_millis(300);
+/// ホイールでページを送った後、次の送りを受け付けるまでの間 (連続入力でページを飛ばさない)
+const WHEEL_COOLDOWN: Duration = Duration::from_millis(280);
 /// 復帰直後のフォーカス遷移を「フォーカス喪失」と誤判定しないための猶予
 const RESTORE_GRACE: Duration = Duration::from_millis(400);
 /// 位置とスクロールのアニメーションの時定数 (秒)。約 4 倍の時間でほぼ収束する
 const MOVE_TAU: f32 = 0.045;
-const SCROLL_TAU: f32 = 0.06;
+/// ページ切替のスライドの時定数 (約 180 ms で収束)
+const PAGE_TAU: f32 = 0.045;
 const FALLBACK_ICON_ID: u64 = 0;
 const FOOTER_HINT: &str = "ドラッグ＆ドロップで追加できます";
 
@@ -98,6 +112,20 @@ enum Hit {
     Gear,
     Pin,
     Item(u64),
+    /// アイテム領域のアイテムがない所 (左右のドラッグでページ切替)
+    Background,
+    PagePrev,
+    PageNext,
+    PageDot(usize),
+}
+
+/// 背景を左右にドラッグしてページを切り替える操作。
+struct Swipe {
+    start_x: f32,
+    start_view: f32,
+    started: Instant,
+    /// しきい値を超えて動かした (超えなければ何もしない)
+    moved: bool,
 }
 
 struct Press {
@@ -174,9 +202,18 @@ pub struct App {
     height: f32,
     slots: Vec<(u64, Rect)>,
     cell: Cell,
-    content_height: f32,
-    scroll: f32,
-    scroll_target: f32,
+    /// 1 ページの件数・ページ数・表示中のページ
+    per_page: usize,
+    pages: usize,
+    page: usize,
+    /// 表示中の横位置 (コンテンツ座標) と目標 (= ページ × ウィンドウ幅)
+    view_x: f32,
+    view_target: f32,
+    swipe: Option<Swipe>,
+    wheel_acc: i32,
+    last_flip: Instant,
+    /// ドラッグ中に止まっている端 (-1 = 左、1 = 右、0 = なし)
+    dwell: i32,
     animate_moves: bool,
     last_frame: Instant,
 
@@ -231,9 +268,15 @@ impl App {
             height: 0.0,
             slots: Vec::new(),
             cell: Cell::WIDE,
-            content_height: 0.0,
-            scroll: 0.0,
-            scroll_target: 0.0,
+            per_page: 1,
+            pages: 1,
+            page: 0,
+            view_x: 0.0,
+            view_target: 0.0,
+            swipe: None,
+            wheel_acc: 0,
+            last_flip: Instant::now(),
+            dwell: 0,
             animate_moves: false,
             last_frame: Instant::now(),
             hover: Hit::None,
@@ -295,6 +338,17 @@ impl App {
                 size_of_val(&corner) as u32,
             );
             windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+            // タッチの操作を OS のジェスチャー (パン等) にせず、マウスの操作として受け取る
+            // (指でのアイテム移動とページのスワイプを、マウスと同じ処理で扱うため)
+            use windows::Win32::UI::Input::Touch::{
+                GESTURECONFIG, GESTURECONFIG_ID, SetGestureConfig,
+            };
+            let block_all = GESTURECONFIG {
+                dwID: GESTURECONFIG_ID(0),
+                dwWant: 0,
+                dwBlock: 1, // GC_ALLGESTURES
+            };
+            let _ = SetGestureConfig(hwnd, 0, &[block_all], size_of::<GESTURECONFIG>() as u32);
         }
         self.place_initially();
         self.apply_shadow();
@@ -335,6 +389,12 @@ impl App {
     /// 従来の位置で復帰し、前面化して入力フォーカスを得る。`reason` は診断ログ用の呼び出し元。
     pub fn show(&mut self, reason: &str) {
         self.ensure_on_screen();
+        if !self.settings.window.remember_page {
+            // 呼び出し時は 1 ページ目から (スライドさせずに切り替える)
+            self.page = 0;
+            self.view_target = 0.0;
+            self.view_x = 0.0;
+        }
         self.shown_at = Instant::now();
         self.reclaim_focus = false;
         self.activated = false;
@@ -579,12 +639,28 @@ impl App {
         }
     }
 
+    /// 上部と下部の帯を除いた高さ (ページ切替の帯を含む)。
+    fn body_height(&self) -> f32 {
+        (self.height - TOP_BAR - FOOTER).max(0.0)
+    }
+
+    /// アイテムを並べる領域。複数ページの時は下端からページ切替の帯を除く。
     fn item_area(&self) -> Rect {
+        let pager = if self.pages > 1 { PAGER_H } else { 0.0 };
         Rect::new(
             0.0,
             TOP_BAR,
             self.width,
-            (self.height - TOP_BAR - FOOTER).max(0.0),
+            (self.body_height() - pager).max(0.0),
+        )
+    }
+
+    fn pager_rect(&self) -> Rect {
+        Rect::new(
+            0.0,
+            TOP_BAR + self.body_height() - PAGER_H,
+            self.width,
+            PAGER_H,
         )
     }
 
@@ -610,11 +686,29 @@ impl App {
         let column_w = self.width / columns as f32;
         let cell = Cell::of(self.settings.window.button_shape, column_w);
         self.cell = cell;
-        let cells = layout::cells(order.len(), columns);
+        let body = self.body_height();
+        let (per_page, pages) = layout::paginate(
+            order.len(),
+            columns,
+            body,
+            body - PAGER_H,
+            cell.row_h,
+            cell.pad_y + cell.button_h,
+        );
+        // 1 ページの件数が変わったら (リサイズなど)、表示中のページの先頭にあったアイテムを含むページへ
+        if per_page != self.per_page {
+            self.page = self.page * self.per_page / per_page;
+        }
+        self.per_page = per_page;
+        self.pages = pages;
+        self.page = self.page.min(pages - 1);
+        let cells = layout::page_cells(order.len(), per_page, columns);
         self.slots.clear();
-        let mut rows = 0;
-        for (&id, &(c, r)) in order.iter().zip(&cells) {
-            let (x, y) = (c as f32 * column_w, r as f32 * cell.row_h);
+        for (&id, &(p, c, r)) in order.iter().zip(&cells) {
+            let (x, y) = (
+                p as f32 * self.width + c as f32 * column_w,
+                r as f32 * cell.row_h,
+            );
             let target = (x + cell.pad_x, y + cell.pad_y);
             if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                 e.target = target;
@@ -624,19 +718,47 @@ impl App {
                 }
             }
             self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
-            rows = rows.max(r + 1);
         }
-        self.content_height = rows as f32 * cell.row_h;
-        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll());
+        if self.swipe.as_ref().is_none_or(|s| !s.moved) {
+            self.view_target = self.page as f32 * self.width;
+        }
         if !animate {
-            self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+            self.view_x = self.view_target;
         }
         self.animate_moves = animate;
         self.invalidate();
     }
 
-    fn max_scroll(&self) -> f32 {
-        (self.content_height - self.item_area().h).max(0.0)
+    // ───────────── ページ ─────────────
+
+    /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
+    fn go_page(&mut self, page: isize) {
+        self.page = page.clamp(0, self.pages as isize - 1) as usize;
+        self.view_target = self.page as f32 * self.width;
+        self.invalidate();
+    }
+
+    /// `index` 番目のアイテムがあるページへ切り替える。
+    fn go_page_of(&mut self, index: usize) {
+        self.go_page((index / self.per_page.max(1)) as isize);
+    }
+
+    /// ページ切替の帯の部品 (前へ・次へ・各ページの点)。点が収まらない時は点を省き、番号を描く。
+    fn pager_parts(&self) -> (Rect, Rect, Option<Vec<Rect>>) {
+        let bar = self.pager_rect();
+        let (arrow_w, dot_w) = (30.0, 14.0);
+        let dots_w = self.pages as f32 * dot_w;
+        let fits = dots_w + (arrow_w + 8.0) * 2.0 <= bar.w - 16.0;
+        let middle_w = if fits { dots_w } else { 64.0 };
+        let left = (bar.w - middle_w) / 2.0;
+        let prev = Rect::new(left - 8.0 - arrow_w, bar.y + 2.0, arrow_w, bar.h - 4.0);
+        let next = Rect::new(left + middle_w + 8.0, bar.y + 2.0, arrow_w, bar.h - 4.0);
+        let dots = fits.then(|| {
+            (0..self.pages)
+                .map(|i| Rect::new(left + i as f32 * dot_w, bar.y, dot_w, bar.h))
+                .collect()
+        });
+        (prev, next, dots)
     }
 
     // ───────────── ヒットテスト ─────────────
@@ -683,13 +805,27 @@ impl App {
             }
             return Hit::Caption;
         }
+        if self.pages > 1 && self.pager_rect().contains(x, y) {
+            let (prev, next, dots) = self.pager_parts();
+            if prev.contains(x, y) {
+                return Hit::PagePrev;
+            }
+            if next.contains(x, y) {
+                return Hit::PageNext;
+            }
+            if let Some(i) = dots.and_then(|d| d.iter().position(|r| r.contains(x, y))) {
+                return Hit::PageDot(i);
+            }
+            return Hit::Background;
+        }
         if self.item_area().contains(x, y) {
-            let (cx, cy) = (x, y - TOP_BAR + self.scroll);
+            let (cx, cy) = (x + self.view_x, y - TOP_BAR);
             for e in &self.entries {
                 if Rect::new(e.target.0, e.target.1, e.width, self.cell.button_h).contains(cx, cy) {
                     return Hit::Item(e.id);
                 }
             }
+            return Hit::Background;
         }
         Hit::None
     }
@@ -703,6 +839,10 @@ impl App {
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.resize.is_some() {
             self.update_resize();
+            return;
+        }
+        if self.swipe.is_some() {
+            self.update_swipe(x);
             return;
         }
         if let Some(p) = &self.press
@@ -726,7 +866,12 @@ impl App {
             self.tracking_leave = window::track_leave(self.hwnd);
         }
         let hit = match self.hit(x, y) {
-            h @ (Hit::Item(_) | Hit::Gear | Hit::Pin) => h,
+            h @ (Hit::Item(_)
+            | Hit::Gear
+            | Hit::Pin
+            | Hit::PagePrev
+            | Hit::PageNext
+            | Hit::PageDot(_)) => h,
             _ => Hit::None,
         };
         if hit != self.hover {
@@ -763,11 +908,21 @@ impl App {
             }
             Hit::Item(id) => {
                 let Some(e) = self.entry(id) else { return };
-                let grab = (x - e.pos.0, y - (TOP_BAR + e.pos.1 - self.scroll));
+                let grab = (x - (e.pos.0 - self.view_x), y - (TOP_BAR + e.pos.1));
                 self.press = Some(Press {
                     id,
                     start: (x, y),
                     grab,
+                });
+                // SAFETY: マウスキャプチャ
+                unsafe { SetCapture(self.hwnd) };
+            }
+            Hit::Background if self.pages > 1 => {
+                self.swipe = Some(Swipe {
+                    start_x: x,
+                    start_view: self.view_x,
+                    started: Instant::now(),
+                    moved: false,
                 });
                 // SAFETY: マウスキャプチャ
                 unsafe { SetCapture(self.hwnd) };
@@ -787,6 +942,14 @@ impl App {
         }
         if self.drag.is_some() {
             self.finish_drag();
+            // SAFETY: キャプチャ解放
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            return;
+        }
+        if self.swipe.is_some() {
+            self.finish_swipe(x);
             // SAFETY: キャプチャ解放
             unsafe {
                 let _ = ReleaseCapture();
@@ -815,6 +978,9 @@ impl App {
                 self.invalidate();
             }
             Hit::Gear => self.open_settings(),
+            Hit::PagePrev => self.go_page(self.page as isize - 1),
+            Hit::PageNext => self.go_page(self.page as isize + 1),
+            Hit::PageDot(i) => self.go_page(i as isize),
             _ => {}
         }
     }
@@ -827,13 +993,67 @@ impl App {
         if self.drag.is_some() {
             self.finish_drag();
         }
+        if self.swipe.take().is_some() {
+            self.go_page(self.page as isize);
+        }
         self.press = None;
     }
 
-    fn on_wheel(&mut self, delta: i16) {
-        self.scroll_target = (self.scroll_target - delta as f32 / 120.0 * self.cell.row_h * 1.5)
-            .clamp(0.0, self.max_scroll());
+    /// ホイール 1 ノッチで 1 ページ送る。`forward` が正なら次のページ (下・右回し)。
+    /// 細かい量で届く入力 (タッチパッド) は 1 ノッチ分たまってから送り、送った直後の入力は捨てる。
+    fn on_wheel(&mut self, forward: i32) {
+        if self.pages <= 1 || self.drag.is_some() || self.swipe.is_some() {
+            return;
+        }
+        if self.last_flip.elapsed() < WHEEL_COOLDOWN {
+            self.wheel_acc = 0;
+            return;
+        }
+        self.wheel_acc += forward;
+        if self.wheel_acc.abs() >= 120 {
+            let step = self.wheel_acc.signum() as isize;
+            self.wheel_acc = 0;
+            self.last_flip = Instant::now();
+            self.go_page(self.page as isize + step);
+        }
+    }
+
+    // ───────────── スワイプ ─────────────
+
+    fn update_swipe(&mut self, x: f32) {
+        let max = (self.pages - 1) as f32 * self.width;
+        let Some(s) = &mut self.swipe else { return };
+        let dx = x - s.start_x;
+        if !s.moved && dx.abs() < DRAG_THRESHOLD {
+            return;
+        }
+        s.moved = true;
+        let mut v = s.start_view - dx;
+        // 最初と最後のページの外は抵抗を付けて少しだけ動かす
+        if v < 0.0 {
+            v *= 0.3;
+        } else if v > max {
+            v = max + (v - max) * 0.3;
+        }
+        self.view_x = v;
+        self.view_target = v;
         self.invalidate();
+    }
+
+    /// 指を離した時、十分動かしたか素早く払っていれば隣のページへ、そうでなければ元のページへ戻す。
+    fn finish_swipe(&mut self, x: f32) {
+        let Some(s) = self.swipe.take() else { return };
+        if !s.moved {
+            return;
+        }
+        let dx = x - s.start_x;
+        let flick = s.started.elapsed() < FLICK_TIME && dx.abs() >= FLICK_DISTANCE;
+        let step = if flick || dx.abs() >= self.width * SWIPE_RATIO {
+            -dx.signum() as isize
+        } else {
+            0
+        };
+        self.go_page(self.page as isize + step);
     }
 
     fn on_right_up(&mut self, x: f32, y: f32) {
@@ -968,25 +1188,42 @@ impl App {
         }
         self.save();
         self.relayout(false);
+        // 追加したアイテムが見えるページへ
+        self.go_page_of(before);
     }
 
     // ───────────── ドラッグ並び替え ─────────────
 
     fn update_drag(&mut self, x: f32, y: f32) {
         let area = self.item_area();
-        let max = self.max_scroll();
         let Some(drag) = &mut self.drag else { return };
         drag.pointer = (x, y);
 
-        // アイテム領域の上下端に近ければ自動スクロール
-        if y < area.y + AUTO_SCROLL_MARGIN {
-            self.scroll_target = (self.scroll_target - 8.0).max(0.0);
-        } else if y > area.y + area.h - AUTO_SCROLL_MARGIN {
-            self.scroll_target = (self.scroll_target + 8.0).min(max);
+        // アイテム領域の左右端でしばらく止まると隣のページへ送る
+        let edge = if self.pages <= 1 || y < area.y || y >= area.y + area.h {
+            0
+        } else if x < area.x + DWELL_MARGIN {
+            -1
+        } else if x >= area.x + area.w - DWELL_MARGIN {
+            1
+        } else {
+            0
+        };
+        if edge != self.dwell {
+            self.dwell = edge;
+            if edge == 0 {
+                self.kill_timer(TIMER_DWELL);
+            } else {
+                self.set_timer(TIMER_DWELL, DWELL_MS);
+            }
         }
 
-        // 対象ボタンの上半分なら前、下半分なら後へ挿入
-        let (cx, cy) = (x, y - TOP_BAR + self.scroll);
+        // 対象ボタンの上半分なら前、下半分なら後へ挿入 (スライド中も行き先のページで判定する)
+        if !area.contains(x, y) {
+            self.invalidate();
+            return;
+        }
+        let (cx, cy) = (x + self.view_target, y - TOP_BAR);
         if let Some(&(target, slot)) = self.slots.iter().find(|(_, r)| r.contains(cx, cy)) {
             let drag = self.drag.as_mut().unwrap();
             if target != drag.id {
@@ -1001,15 +1238,32 @@ impl App {
         self.invalidate();
     }
 
+    /// ドラッグ中に左右端で止まっていたら隣のページへ送り、止まり続ける間は繰り返す。
+    fn on_dwell(&mut self) {
+        let Some(pointer) = self.drag.as_ref().map(|d| d.pointer) else {
+            self.dwell = 0;
+            return;
+        };
+        let target = self.page as isize + self.dwell as isize;
+        if self.dwell == 0 || target < 0 || target >= self.pages as isize {
+            return;
+        }
+        self.go_page(target);
+        self.set_timer(TIMER_DWELL, DWELL_MS);
+        self.update_drag(pointer.0, pointer.1);
+    }
+
     /// 左ボタンを離した時点の順序を確定して保存する。掴んでいたボタンは
     /// 追従表示の位置から新しい場所へ滑らかに収まる。
     fn finish_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
         self.press = None;
+        self.dwell = 0;
+        self.kill_timer(TIMER_DWELL);
         let changed = drag.order != self.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         let floating = (
-            drag.pointer.0 - drag.grab.0,
-            drag.pointer.1 - drag.grab.1 - TOP_BAR + self.scroll,
+            drag.pointer.0 - drag.grab.0 + self.view_x,
+            drag.pointer.1 - drag.grab.1 - TOP_BAR,
         );
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == drag.id) {
             e.pos = floating;
@@ -1301,12 +1555,12 @@ impl App {
                 self.animate_moves = false;
             }
         }
-        let ds = self.scroll_target - self.scroll;
-        if ds.abs() > 0.2 {
-            self.scroll += ds * (1.0 - (-dt / SCROLL_TAU).exp());
+        let dv = self.view_target - self.view_x;
+        if dv.abs() > 0.3 {
+            self.view_x += dv * (1.0 - (-dt / PAGE_TAU).exp());
             moving = true;
         } else {
-            self.scroll = self.scroll_target;
+            self.view_x = self.view_target;
         }
         moving || self.drag.is_some()
     }
@@ -1367,30 +1621,22 @@ impl App {
         let dragging = self.drag.as_ref().map(|d| d.id);
         for e in &self.entries {
             let r = Rect::new(
-                e.pos.0,
-                area.y + e.pos.1 - self.scroll,
+                e.pos.0 - self.view_x,
+                area.y + e.pos.1,
                 e.width,
                 self.cell.button_h,
             );
-            if r.y + r.h < area.y || r.y > area.y + area.h {
+            if r.x + r.w < area.x || r.x > area.x + area.w {
                 continue;
             }
             let faded = dragging == Some(e.id);
             let hovered = self.hover == Hit::Item(e.id) && !faded;
             self.draw_button(e, r, hovered, if faded { 0.35 } else { 1.0 });
         }
-        if self.content_height > area.h {
-            // スクロール位置の目安
-            let ratio = area.h / self.content_height;
-            let bar_h = (area.h * ratio).max(24.0);
-            let bar_y = area.y + (area.h - bar_h) * (self.scroll / self.max_scroll().max(1.0));
-            gfx.fill_round(
-                Rect::new(self.width - 5.0, bar_y, 3.0, bar_h),
-                crate::ui::rad(1.5),
-                skin.scrollbar,
-            );
-        }
         gfx.pop_clip();
+        if self.pages > 1 {
+            self.draw_pager();
+        }
 
         // 下部の案内
         let footer = self.footer.as_deref().unwrap_or(FOOTER_HINT);
@@ -1416,6 +1662,56 @@ impl App {
 
         if animating {
             self.invalidate();
+        }
+    }
+
+    /// ページ切替の帯 (前へ・ページの点・次へ)。点が収まらない幅では「現在 / 全体」を描く。
+    fn draw_pager(&self) {
+        let gfx = &self.gfx;
+        let skin = crate::skin::palette();
+        let (prev, next, dots) = self.pager_parts();
+        for (r, hit, glyph, enabled) in [
+            (prev, Hit::PagePrev, "\u{E76B}", self.page > 0),
+            (next, Hit::PageNext, "\u{E76C}", self.page + 1 < self.pages),
+        ] {
+            if self.hover == hit && enabled {
+                crate::ui::pill(gfx, r, true);
+            }
+            let color = if enabled {
+                skin.overlay_text
+            } else {
+                skin.scrollbar.with_alpha(skin.scrollbar.3 * 0.5)
+            };
+            gfx.text(glyph, r, color, TextStyle::Glyph);
+        }
+        match dots {
+            Some(dots) => {
+                for (i, r) in dots.iter().enumerate() {
+                    let current = i == self.page;
+                    let d = if current || self.hover == Hit::PageDot(i) {
+                        7.0
+                    } else {
+                        5.0
+                    };
+                    let dot = Rect::new(r.x + (r.w - d) / 2.0, r.y + (r.h - d) / 2.0, d, d);
+                    let color = if current {
+                        skin.overlay_text
+                    } else {
+                        skin.scrollbar
+                    };
+                    gfx.fill_round(dot, d / 2.0, color);
+                }
+            }
+            None => {
+                let text = format!("{} / {}", self.page + 1, self.pages);
+                let left = prev.x + prev.w + 8.0;
+                gfx.text(
+                    &text,
+                    Rect::new(left, prev.y, next.x - 8.0 - left, prev.h),
+                    skin.overlay_text,
+                    TextStyle::Small,
+                );
+            }
         }
     }
 
@@ -1545,7 +1841,9 @@ impl App {
                 let (x, y) = point();
                 self.on_right_up(x, y);
             }
-            WM_MOUSEWHEEL => self.on_wheel(((wparam.0 >> 16) & 0xFFFF) as i16),
+            // 縦のホイールは下へ回すと次のページ、横 (チルト・タッチパッド) は右で次のページ
+            WM_MOUSEWHEEL => self.on_wheel(-(((wparam.0 >> 16) & 0xFFFF) as i16 as i32)),
+            WM_MOUSEHWHEEL => self.on_wheel(((wparam.0 >> 16) & 0xFFFF) as i16 as i32),
             WM_DROPFILES => self.on_drop_files(HDROP(wparam.0 as *mut _)),
             WM_ACTIVATE => {
                 crate::log::debug(&format!(
@@ -1562,6 +1860,10 @@ impl App {
                 }
             }
             WM_TIMER if wparam.0 == TIMER_WATCH => self.watch(),
+            WM_TIMER if wparam.0 == TIMER_DWELL => {
+                self.kill_timer(TIMER_DWELL);
+                self.on_dwell();
+            }
             WM_TIMER => {
                 // 見張り以外は 1 回限り
                 self.kill_timer(wparam.0);
