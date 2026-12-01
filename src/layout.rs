@@ -155,57 +155,128 @@ pub fn tile_parts(w: f32, h: f32) -> TileParts {
 
 /// 情報エリアの左右の余白
 pub const DASH_PAD_X: f32 = 14.0;
-/// 時計・CPU・GPU の 1 段の高さ
-pub const DASH_METER_H: f32 = 62.0;
-/// ドライブの 1 行の高さ
-pub const DASH_DRIVE_H: f32 = 18.0;
-const DASH_TOP: f32 = 2.0;
-const DASH_GAP: f32 = 8.0;
-const DASH_BOTTOM: f32 = 12.0;
-/// 時計・計器 1 つの最小幅と、ドライブ 1 つの最小幅
-const DASH_BLOCK_MIN_W: f32 = 132.0;
-const DASH_DRIVE_MIN_W: f32 = 124.0;
+/// 1 段の高さ (時計・上下に重ねた CPU と GPU・縦に積んだドライブ)
+pub const DASH_ROW_H: f32 = 56.0;
+const DASH_TOP: f32 = 4.0;
+const DASH_BOTTOM: f32 = 10.0;
+/// 時計・計器・ドライブの間隔 (区切り線はこの中央)
+pub const DASH_GAP: f32 = 18.0;
+/// 時計の幅
+pub const DASH_CLOCK_W: f32 = 100.0;
+/// 計器 (CPU・GPU) の最小幅
+const DASH_METER_MIN_W: f32 = 130.0;
+/// ドライブの 1 列の最小幅・最大幅と、1 行の高さの範囲
+const DASH_DRIVE_MIN_W: f32 = 72.0;
+const DASH_DRIVE_MAX_W: f32 = 170.0;
+const DASH_DRIVE_ROW_MIN: f32 = 11.0;
+const DASH_DRIVE_ROW_MAX: f32 = 16.0;
+/// 1 段に収まらない時に、ドライブを別の段へ並べる時の 1 つの幅
+const DASH_DRIVE_GRID_W: f32 = 124.0;
 
-/// 情報エリアの配置。幅と項目数だけで決まり、ボタンの大きさには依存しない。
+/// 情報エリアの配置 (情報エリアの左上からの座標)。幅と項目数だけで決まり、
+/// ボタンの大きさには依存しない。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Dash {
-    /// 時計と計器 (CPU・GPU) を並べる列数・段数
-    pub block_cols: usize,
-    pub block_rows: usize,
-    /// ドライブを並べる列数・行数
+    /// 時計の枠 (x, y, 幅)。高さは [`DASH_ROW_H`]
+    pub clock: (f32, f32, f32),
+    /// 計器 (CPU・GPU を上下に重ねる) の枠 (x, y, 幅)。高さは [`DASH_ROW_H`]
+    pub meters: (f32, f32, f32),
+    /// ドライブの枠 (x, y, 幅、高さ)。各列を上から埋めてから右の列へ
+    pub drives: (f32, f32, f32, f32),
     pub drive_cols: usize,
     pub drive_rows: usize,
-    /// 時計・計器の段の上端と、ドライブの行の上端 (情報エリアの上端から)
-    pub blocks_y: f32,
-    pub drives_y: f32,
+    /// 時計・計器・ドライブがすべて 1 段に並んでいるか (区切り線の引き方が変わる)
+    pub single_row: bool,
     pub height: f32,
 }
 
-/// 幅 `width` に、時計 + 計器 `meters` 個とドライブ `drives` 個を並べる。
-/// 狭い時は段を増やす (横にはみ出さない)。
-pub fn dashboard(width: f32, meters: usize, drives: usize) -> Dash {
+/// 幅 `width` に時計・計器・ドライブ `drives` 個を並べる。なるべく 1 段に収め、
+/// 収まらない幅ではドライブ、さらに計器を下の段へ回す (横にはみ出さない)。
+pub fn dashboard(width: f32, drives: usize) -> Dash {
     let inner = (width - DASH_PAD_X * 2.0).max(1.0);
-    let blocks = 1 + meters;
-    let block_cols = ((inner / DASH_BLOCK_MIN_W) as usize).clamp(1, blocks);
-    let block_rows = blocks.div_ceil(block_cols);
-    let drive_cols = ((inner / DASH_DRIVE_MIN_W) as usize).clamp(1, drives.max(1));
-    let drive_rows = drives.div_ceil(drive_cols);
-    let blocks_y = DASH_TOP;
-    let drives_y = blocks_y + block_rows as f32 * DASH_METER_H + DASH_GAP;
-    let height = if drives > 0 {
-        drives_y + drive_rows as f32 * DASH_DRIVE_H + DASH_BOTTOM
+    let x0 = DASH_PAD_X;
+    let mut y = DASH_TOP;
+
+    // 1 段に収める時のドライブの列数・行数 (1 段の高さに収まる行数で縦に積む)
+    let max_rows = (DASH_ROW_H / DASH_DRIVE_ROW_MIN) as usize;
+    let stack_cols = drives.div_ceil(max_rows);
+    let stack_rows = if drives > 0 {
+        drives.div_ceil(stack_cols)
     } else {
-        blocks_y + block_rows as f32 * DASH_METER_H + DASH_BOTTOM
+        0
     };
-    Dash {
-        block_cols,
-        block_rows,
-        drive_cols,
-        drive_rows,
-        blocks_y,
-        drives_y,
-        height,
+    let drives_min = if drives > 0 {
+        DASH_GAP + stack_cols as f32 * DASH_DRIVE_MIN_W
+    } else {
+        0.0
+    };
+    let single_row = inner >= DASH_CLOCK_W + DASH_GAP + DASH_METER_MIN_W + drives_min;
+
+    if single_row {
+        let drives_w = if drives > 0 {
+            (inner * 0.32)
+                .clamp(
+                    stack_cols as f32 * DASH_DRIVE_MIN_W,
+                    stack_cols as f32 * DASH_DRIVE_MAX_W,
+                )
+                .min(inner - DASH_CLOCK_W - DASH_GAP * 2.0 - DASH_METER_MIN_W)
+        } else {
+            0.0
+        };
+        let meters_w =
+            inner - DASH_CLOCK_W - DASH_GAP - if drives > 0 { DASH_GAP + drives_w } else { 0.0 };
+        let meters_x = x0 + DASH_CLOCK_W + DASH_GAP;
+        return Dash {
+            clock: (x0, y, DASH_CLOCK_W),
+            meters: (meters_x, y, meters_w),
+            drives: (meters_x + meters_w + DASH_GAP, y, drives_w, DASH_ROW_H),
+            drive_cols: stack_cols,
+            drive_rows: stack_rows,
+            single_row,
+            height: y + DASH_ROW_H + DASH_BOTTOM,
+        };
     }
+
+    // 狭い時: 時計と計器が並べばその段、並ばなければ計器を次の段へ
+    let clock = (x0, y, DASH_CLOCK_W.min(inner));
+    let meters = if inner >= DASH_CLOCK_W + DASH_GAP + DASH_METER_MIN_W {
+        (
+            x0 + DASH_CLOCK_W + DASH_GAP,
+            y,
+            inner - DASH_CLOCK_W - DASH_GAP,
+        )
+    } else {
+        y += DASH_ROW_H;
+        (x0, y, inner)
+    };
+    y += DASH_ROW_H;
+    // ドライブは下の段に横へ並べ、各列を上から埋める
+    let (cols, rows) = if drives > 0 {
+        let cols = ((inner / DASH_DRIVE_GRID_W) as usize).clamp(1, drives);
+        let rows = drives.div_ceil(cols);
+        (drives.div_ceil(rows), rows)
+    } else {
+        (0, 0)
+    };
+    let drives_h = rows as f32 * DASH_DRIVE_ROW_MAX;
+    let drives_y = y + if drives > 0 { 8.0 } else { 0.0 };
+    Dash {
+        clock,
+        meters,
+        drives: (x0, drives_y, inner, drives_h),
+        drive_cols: cols,
+        drive_rows: rows,
+        single_row,
+        height: drives_y + drives_h + DASH_BOTTOM,
+    }
+}
+
+/// ドライブの 1 行の高さ (行数が少なければ広めに、最大 16)。
+pub fn dash_drive_row_h(d: &Dash) -> f32 {
+    if d.drive_rows == 0 {
+        return 0.0;
+    }
+    (d.drives.3 / d.drive_rows as f32).clamp(DASH_DRIVE_ROW_MIN, DASH_DRIVE_ROW_MAX)
 }
 
 /// 上部表示用の文字列 `幅×高さ N列`。
@@ -304,22 +375,40 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_fits_one_row() {
+        // 468px: 時計・計器・ドライブ 5 台 (縦に 1 列) が 1 段に並ぶ
+        let d = dashboard(468.0, 5);
+        assert!(d.single_row);
+        assert_eq!((d.drive_cols, d.drive_rows), (1, 5));
+        assert_eq!(d.height, 4.0 + 56.0 + 10.0);
+        assert_eq!(d.clock.2, DASH_CLOCK_W);
+        // 横にはみ出さない
+        assert!(d.drives.0 + d.drives.2 <= 468.0 - DASH_PAD_X + 0.01);
+        assert!(d.meters.2 >= 130.0);
+        // 6 台以上は列を増やす (行数は均等に)
+        let d = dashboard(700.0, 7);
+        assert!(d.single_row);
+        assert_eq!((d.drive_cols, d.drive_rows), (2, 4));
+        // ドライブなし
+        let d = dashboard(300.0, 0);
+        assert!(d.single_row);
+        assert_eq!(d.drives.2, 0.0);
+        // 幅が変わらなければ同じ配置 (ボタンの大きさに依存しない)
+        assert_eq!(dashboard(700.0, 3), dashboard(700.0, 3));
+    }
+
+    #[test]
     fn dashboard_wraps_when_narrow() {
-        // 十分な幅: 時計・CPU・GPU が 1 段、ドライブ 5 個は 3 列 × 2 行
-        let d = dashboard(468.0, 2, 5);
-        assert_eq!((d.block_cols, d.block_rows), (3, 1));
-        assert_eq!((d.drive_cols, d.drive_rows), (3, 2));
-        assert_eq!(d.height, 2.0 + 62.0 + 8.0 + 36.0 + 12.0);
-        // 狭い: 段を増やす
-        let d = dashboard(234.0, 2, 2);
-        assert_eq!((d.block_cols, d.block_rows), (1, 3));
-        assert_eq!((d.drive_cols, d.drive_rows), (1, 2));
-        // GPU なし・ドライブなし
-        let d = dashboard(468.0, 1, 0);
-        assert_eq!((d.block_cols, d.block_rows, d.drive_rows), (2, 1, 0));
-        assert_eq!(d.height, 2.0 + 62.0 + 12.0);
-        // 幅が変わらなければ高さも変わらない (ボタンの大きさに依存しない)
-        assert_eq!(dashboard(700.0, 2, 3), dashboard(700.0, 2, 3));
+        // 時計と計器は並ぶが、ドライブは下の段へ
+        let d = dashboard(320.0, 3);
+        assert!(!d.single_row);
+        assert_eq!(d.meters.1, d.clock.1);
+        assert_eq!((d.drive_cols, d.drive_rows), (2, 2));
+        assert!(d.height > 4.0 + 56.0 + 10.0);
+        // さらに狭いと計器も下の段へ
+        let d = dashboard(234.0, 2);
+        assert!(d.meters.1 > d.clock.1);
+        assert!(d.drives.0 + d.drives.2 <= 234.0);
     }
 
     #[test]

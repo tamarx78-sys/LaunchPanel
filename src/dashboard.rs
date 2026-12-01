@@ -3,35 +3,26 @@
 //! オーディオ機器のフロントパネルに見立て、カードやボタンで囲まずにウィンドウの下地へ直接描く。
 //! 見出しは刻印風 (1 段下に影を落とした小さな字間の広い文字)、計器は表示灯・細い折れ線・目盛り、
 //! 区切りは彫り込んだような 2 本線 (暗い線と明るい線)。配置は [`crate::layout::dashboard`] が決める。
+//! なるべく 1 段に収めるため、CPU と GPU は上下に重ね、ドライブは縦に積む。
 
 use windows::Win32::Foundation::SYSTEMTIME;
 
-use crate::history::HISTORY;
-use crate::layout::{DASH_DRIVE_H, DASH_METER_H, DASH_PAD_X, Dash};
+use crate::history::{HISTORY, History};
+use crate::layout::{DASH_GAP, DASH_ROW_H, Dash, dash_drive_row_h};
 use crate::monitor::{Drive, Stats};
 use crate::render::{Color, Gfx, Rect, TextFx, TextStyle};
 
 const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-/// 時計・計器の間隔 (区切り線はこの中央)
-const BLOCK_GAP: f32 = 18.0;
-const DRIVE_GAP: f32 = 18.0;
 /// 計器の表示灯が黄・赤になる使用率
 const LOAD_WARN: f32 = 0.7;
 const LOAD_ALERT: f32 = 0.9;
 /// ドライブのバーが黄・赤になる空きの割合
 const FREE_WARN: f32 = 0.10;
 const FREE_ALERT: f32 = 0.05;
-
-/// 表示する計器 (時計の右に並ぶ)。
-enum Block<'a> {
-    Clock,
-    Meter(&'a str, &'a crate::history::History),
-}
-
-/// 計器の数 (時計を除く)。GPU が取れない環境では CPU だけ。
-pub fn meter_count(stats: &Stats) -> usize {
-    1 + stats.gpu.is_some() as usize
-}
+/// ドライブを複数列に積む時の列の間隔
+const DRIVE_COL_GAP: f32 = 12.0;
+/// ドライブの空き容量の数字を添える最小の幅 (狭ければバーだけ)
+const DRIVE_NUMBER_MIN_W: f32 = 130.0;
 
 pub fn draw(gfx: &Gfx, area: Rect, dash: &Dash, stats: &Stats, now: &SYSTEMTIME) {
     let p = crate::skin::palette();
@@ -43,60 +34,45 @@ pub fn draw(gfx: &Gfx, area: Rect, dash: &Dash, stats: &Stats, now: &SYSTEMTIME)
         warn: p.meter_warn,
         alert: p.meter_alert,
     };
-    let x0 = area.x + DASH_PAD_X;
-    let inner = (area.w - DASH_PAD_X * 2.0).max(1.0);
+    let at = |(x, y, w): (f32, f32, f32)| Rect::new(area.x + x, area.y + y, w, DASH_ROW_H);
+    let (clock_r, meters_r) = (at(dash.clock), at(dash.meters));
+    let (dx, dy, dw, dh) = dash.drives;
+    let drives_r = Rect::new(area.x + dx, area.y + dy, dw, dh);
 
-    // 時計と計器
-    let mut blocks = vec![Block::Clock, Block::Meter("CPU", &stats.cpu)];
+    clock(gfx, clock_r, now, &ink);
+    // 計器: CPU と (取れれば) GPU を上下に重ねる
+    let mut meters: Vec<(&str, &History)> = vec![("CPU", &stats.cpu)];
     if let Some(gpu) = &stats.gpu {
-        blocks.push(Block::Meter("GPU", gpu));
+        meters.push(("GPU", gpu));
     }
-    let bw = inner / dash.block_cols as f32;
-    for (i, block) in blocks.iter().enumerate() {
-        let (col, row) = (i % dash.block_cols, i / dash.block_cols);
-        let bx = x0 + col as f32 * bw;
-        let by = area.y + dash.blocks_y + row as f32 * DASH_METER_H;
-        let last = col + 1 == dash.block_cols || i + 1 == blocks.len();
-        let r = Rect::new(
-            bx,
-            by,
-            bw - if last { 0.0 } else { BLOCK_GAP },
-            DASH_METER_H - 8.0,
-        );
-        if col > 0 {
-            groove_v(
-                gfx,
-                bx - BLOCK_GAP / 2.0,
-                by + 4.0,
-                by + DASH_METER_H - 12.0,
-            );
-        }
-        match block {
-            Block::Clock => clock(gfx, r, now, &ink),
-            Block::Meter(name, history) => meter(gfx, r, name, history, &ink),
-        }
+    let row_h = DASH_ROW_H / meters.len() as f32;
+    for (i, (name, history)) in meters.iter().enumerate() {
+        let r = Rect::new(meters_r.x, meters_r.y + i as f32 * row_h, meters_r.w, row_h);
+        meter(gfx, r, name, history, &ink);
     }
-
-    // ドライブ
     if stats.drive_slots > 0 {
-        let y = area.y + dash.drives_y;
-        groove_h(gfx, x0, x0 + inner, y - 6.0);
-        let cw = inner / dash.drive_cols as f32;
-        for (i, d) in stats.drives.iter().enumerate() {
-            let (col, row) = (i % dash.drive_cols, i / dash.drive_cols);
-            let last = col + 1 == dash.drive_cols;
-            let r = Rect::new(
-                x0 + col as f32 * cw,
-                y + row as f32 * DASH_DRIVE_H,
-                cw - if last { 0.0 } else { DRIVE_GAP },
-                DASH_DRIVE_H,
-            );
-            drive(gfx, r, d, &ink);
-        }
+        drives(gfx, drives_r, dash, &stats.drives, &ink);
     }
 
+    // 区切り線 (同じ段で隣り合う所は縦、段が変わる所は横)
+    let groove = |a: Rect, b: Rect| {
+        if (a.y - b.y).abs() < 1.0 {
+            groove_v(gfx, b.x - DASH_GAP / 2.0, b.y + 3.0, b.y + DASH_ROW_H - 5.0);
+        } else {
+            groove_h(gfx, area.x + 14.0, area.x + area.w - 14.0, b.y - 5.0);
+        }
+    };
+    groove(clock_r, meters_r);
+    if stats.drive_slots > 0 {
+        groove(meters_r, drives_r);
+    }
     // ランチャーとの境目
-    groove_h(gfx, x0, x0 + inner, area.y + area.h - 4.0);
+    groove_h(
+        gfx,
+        area.x + 14.0,
+        area.x + area.w - 14.0,
+        area.y + area.h - 4.0,
+    );
 }
 
 struct Ink {
@@ -174,59 +150,61 @@ fn clock(gfx: &Gfx, r: Rect, t: &SYSTEMTIME, ink: &Ink) {
     engraved(
         gfx,
         &hm,
-        Rect::new(r.x - 1.0, r.y - 2.0, r.w, 40.0),
+        Rect::new(r.x - 1.0, r.y - 3.0, r.w + 1.0, 40.0),
         ink.text,
         TextStyle::Dial,
         TABULAR,
     );
+    let sec_x = r.x + hm_w + 2.0;
     engraved(
         gfx,
         &format!("{:02}", t.wSecond),
-        Rect::new(r.x + hm_w + 3.0, r.y + 11.0, 30.0, 24.0),
+        Rect::new(sec_x, r.y + 10.0, (r.x + r.w - sec_x).max(0.0), 24.0),
         ink.meter.with_alpha(0.9),
         TextStyle::DialSmall,
         TABULAR,
     );
     let date = format!(
-        "{}   {:04}.{:02}.{:02}",
+        "{}  {:02}.{:02}",
         WEEKDAYS[(t.wDayOfWeek as usize).min(6)],
-        t.wYear,
         t.wMonth,
         t.wDay
     );
     engraved(
         gfx,
         &date,
-        Rect::new(r.x, r.y + 38.0, r.w, 14.0),
+        Rect::new(r.x, r.y + 37.0, r.w, 14.0),
         ink.label,
         TextStyle::Engrave,
-        tracked(1.2),
+        tracked(1.4),
     );
 }
 
-/// 計器: 表示灯・見出し・現在値 (%)、その下に約 60 秒の折れ線と目盛り。
-fn meter(gfx: &Gfx, r: Rect, name: &str, history: &crate::history::History, ink: &Ink) {
+/// 計器 1 行: 表示灯・見出し・約 60 秒の折れ線 (目盛り付き)・現在値 (%)。
+fn meter(gfx: &Gfx, r: Rect, name: &str, history: &History, ink: &Ink) {
+    const LABEL_W: f32 = 46.0;
+    const VALUE_W: f32 = 40.0;
     let latest = history.latest();
-    let color = ink.load(latest.unwrap_or(0.0));
+    let cy = r.y + r.h / 2.0;
     led(
         gfx,
         r.x + 4.0,
-        r.y + 9.0,
-        if latest.is_some() { color } else { ink.faint },
+        cy,
+        latest.map_or(ink.faint, |v| ink.load(v)),
     );
     engraved(
         gfx,
         name,
-        Rect::new(r.x + 13.0, r.y + 2.0, 60.0, 14.0),
+        Rect::new(r.x + 13.0, r.y, LABEL_W - 13.0, r.h),
         ink.label,
         TextStyle::Engrave,
-        tracked(1.8),
+        tracked(1.6),
     );
     let value = latest.map_or("--".to_owned(), |v| format!("{:.0}", v * 100.0));
     engraved(
         gfx,
         &value,
-        Rect::new(r.x, r.y - 4.0, r.w - 13.0, 26.0),
+        Rect::new(r.x + r.w - VALUE_W - 11.0, r.y - 1.0, VALUE_W, r.h),
         ink.text,
         TextStyle::Readout,
         TABULAR,
@@ -234,47 +212,71 @@ fn meter(gfx: &Gfx, r: Rect, name: &str, history: &crate::history::History, ink:
     engraved(
         gfx,
         "%",
-        Rect::new(r.x + r.w - 11.0, r.y + 4.0, 12.0, 14.0),
+        Rect::new(r.x + r.w - 10.0, r.y + 1.0, 10.0, r.h),
         ink.label,
         TextStyle::Engrave,
         TextFx::default(),
     );
 
-    // 折れ線と目盛り (基線・50% の補助線・15 秒ごとの刻み)
-    let g = Rect::new(r.x, r.y + 24.0, r.w, (r.h - 26.0).max(8.0));
+    // 折れ線と目盛り (基線と 15 秒ごとの刻み)
+    let g = Rect::new(
+        r.x + LABEL_W,
+        r.y + 5.0,
+        r.w - LABEL_W - VALUE_W - 16.0,
+        (r.h - 9.0).max(6.0),
+    );
+    if g.w < 16.0 {
+        return;
+    }
     let base = g.y + g.h;
     gfx.fill_rect(Rect::new(g.x, base, g.w, 1.0), ink.faint);
-    gfx.fill_rect(
-        Rect::new(g.x, g.y + g.h / 2.0, g.w, 1.0),
-        ink.faint.with_alpha(ink.faint.3 * 0.45),
-    );
     let step = g.w / (HISTORY - 1) as f32;
     for i in (0..HISTORY).step_by(15) {
         let x = g.x + g.w - i as f32 * step;
-        gfx.fill_rect(Rect::new(x - 0.5, base - 3.0, 1.0, 3.0), ink.faint);
+        gfx.fill_rect(Rect::new(x - 0.5, base - 2.0, 1.0, 2.0), ink.faint);
     }
-    let values = history.values();
     gfx.graph(
         g,
-        &values,
+        &history.values(),
         HISTORY,
         ink.meter.with_alpha(0.95),
         ink.meter.with_alpha(0.13),
-        1.25,
+        1.2,
     );
 }
 
-/// ドライブ: 刻印風のドライブ文字、使用率の細いバー、空き容量。
+/// ドライブを縦に積む (行数を超えたら右の列へ)。
+fn drives(gfx: &Gfx, r: Rect, dash: &Dash, drives: &[Drive], ink: &Ink) {
+    if dash.drive_cols == 0 || dash.drive_rows == 0 {
+        return;
+    }
+    let row_h = dash_drive_row_h(dash);
+    let top = r.y + ((r.h - row_h * dash.drive_rows as f32) / 2.0).max(0.0);
+    let cols = dash.drive_cols as f32;
+    let cw = (r.w - DRIVE_COL_GAP * (cols - 1.0)) / cols;
+    for (i, d) in drives.iter().enumerate() {
+        let (col, row) = (i / dash.drive_rows, i % dash.drive_rows);
+        let cell = Rect::new(
+            r.x + col as f32 * (cw + DRIVE_COL_GAP),
+            top + row as f32 * row_h,
+            cw,
+            row_h,
+        );
+        drive(gfx, cell, d, ink);
+    }
+}
+
+/// ドライブ 1 行: 刻印風のドライブ文字、使用率の細いバー、幅があれば空き容量。
 fn drive(gfx: &Gfx, r: Rect, d: &Drive, ink: &Ink) {
-    const LETTER_W: f32 = 24.0;
-    const FREE_W: f32 = 62.0;
+    const LETTER_W: f32 = 20.0;
+    const FREE_W: f32 = 52.0;
     engraved(
         gfx,
         &format!("{}:", d.letter),
         Rect::new(r.x, r.y, LETTER_W, r.h),
         ink.label,
         TextStyle::Engrave,
-        tracked(1.0),
+        tracked(0.8),
     );
     let free_ratio = 1.0 - d.used_ratio();
     let color = if free_ratio < FREE_ALERT {
@@ -284,30 +286,34 @@ fn drive(gfx: &Gfx, r: Rect, d: &Drive, ink: &Ink) {
     } else {
         ink.meter
     };
+    let number = r.w >= DRIVE_NUMBER_MIN_W;
+    let bar_h = if r.h >= 14.0 { 4.0 } else { 3.0 };
     let bar = Rect::new(
         r.x + LETTER_W,
-        r.y + r.h / 2.0 - 1.5,
-        (r.w - LETTER_W - FREE_W - 6.0).max(0.0),
-        3.0,
+        r.y + (r.h - bar_h) / 2.0,
+        (r.w - LETTER_W - if number { FREE_W + 4.0 } else { 0.0 }).max(0.0),
+        bar_h,
     );
-    gfx.fill_round(bar, 1.5, ink.faint);
+    gfx.fill_round(bar, bar_h / 2.0, ink.faint);
     gfx.fill_round(
         Rect::new(bar.x, bar.y, bar.w * d.used_ratio(), bar.h),
-        1.5,
+        bar_h / 2.0,
         color.with_alpha(0.9),
     );
-    engraved(
-        gfx,
-        &format_bytes(d.free),
-        Rect::new(r.x + r.w - FREE_W, r.y, FREE_W, r.h),
-        if free_ratio < FREE_WARN {
-            color
-        } else {
-            ink.text.with_alpha(0.85)
-        },
-        TextStyle::ReadoutSmall,
-        TABULAR,
-    );
+    if number {
+        engraved(
+            gfx,
+            &format_bytes(d.free),
+            Rect::new(r.x + r.w - FREE_W, r.y, FREE_W, r.h),
+            if free_ratio < FREE_WARN {
+                color
+            } else {
+                ink.text.with_alpha(0.85)
+            },
+            TextStyle::ReadoutSmall,
+            TABULAR,
+        );
+    }
 }
 
 /// 容量の表示 (エクスプローラーと同じく 1024 単位)。

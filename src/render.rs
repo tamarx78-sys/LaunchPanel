@@ -207,7 +207,7 @@ impl Fonts {
                     dwrite,
                     display,
                     DWRITE_FONT_WEIGHT_LIGHT,
-                    19.0,
+                    16.0,
                     right,
                     false,
                 )?,

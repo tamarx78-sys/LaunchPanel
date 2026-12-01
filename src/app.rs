@@ -328,7 +328,7 @@ impl App {
             startup_icons: Some(config.items.len() + 1),
             monitor,
             stats: Default::default(),
-            dash: layout::dashboard(0.0, 0, 0),
+            dash: layout::dashboard(0.0, 0),
             info_h: 0.0,
         });
         for item in config.items {
@@ -703,11 +703,7 @@ impl App {
             self.info_h = 0.0;
             return;
         }
-        self.dash = layout::dashboard(
-            self.width,
-            crate::dashboard::meter_count(&self.stats),
-            self.stats.drive_slots,
-        );
+        self.dash = layout::dashboard(self.width, self.stats.drive_slots);
         let room = self.height - TOP_BAR - FOOTER;
         self.info_h = if room - self.dash.height >= MIN_LAUNCHER_H {
             self.dash.height
