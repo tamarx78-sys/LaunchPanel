@@ -2,7 +2,7 @@
 
 English | [日本語](README.md)
 
-LaunchPanel is a Windows launcher for quickly opening frequently used applications, files, folders, and websites.
+LaunchPanel is a Windows launcher for quickly opening frequently used applications, files, folders, and websites. Since v3.0.0 it also works as a PC control panel, with a clock, CPU, GPU, and drive usage display and audio output switching.
 
 It is built with Rust + Win32 + Direct2D / DirectWrite and ships as a single executable under 1 MB that needs no runtime or installation.
 
@@ -40,6 +40,7 @@ The screenshots show the Japanese UI.
 - Window shadow with adjustable strength
 - Customizable button color, transparency, text color, and bold text
 - **Skins** (v2.3.0 and later): switch the colors, font, and drawing style of every window at once (see below)
+- **Deck & Dashboard** (v3.0.0 and later): Stream Deck-style square buttons, pages, an info area at the top, and audio output switching (see below)
 - Settings window that works entirely with the mouse (sliders, switches, a color picker, drag and drop)
 
 ## Skins
@@ -53,6 +54,19 @@ Choose a skin under "Skin" at the top of the settings window to change the look 
 
 The Fallout-style skin uses its own colors instead of the button background color (standard), transparency, and text color settings. Group colors are shown as a bar on the left edge of each button, and bold text still applies. The background (image, blurred wallpaper, or acrylic) is covered with a dark green layer, so it shows through only faintly.
 
+## Deck & Dashboard (v3.0.0 and later)
+
+These features are modeled on the front panel of high-end audio equipment. Each one can be turned on or off in the settings window, and all are off by default.
+
+| Feature | Description |
+| --- | --- |
+| Square buttons | Set "Button shape" to square for Stream Deck-style buttons with the icon on top and the name (up to two lines) below. The column width is 78–240px and is remembered separately from the wide buttons |
+| Pages | When the items do not fit, they are split into pages instead of scrolling. Switch pages with the arrows, the page dots, the mouse wheel, dragging the background left or right, or swiping on a touch screen. Hold a dragged button at the left or right edge to move it to another page. Choose whether the first page or the last viewed page is shown when the window is called up |
+| Info area | Shows the clock, CPU and GPU usage (with a graph of about the last 60 seconds), and drive usage at the top. History is collected while the window is in the tray, so recent activity is visible as soon as you open it |
+| Audio output switching | Two buttons at the bottom switch the Windows default output device. The lit indicator shows the current output, and changes made in Windows are reflected |
+
+Audio output switching uses an undocumented Windows interface (IPolicyConfig) to change the default device. Many switching tools use the same method, but it may stop working in a future version of Windows.
+
 ## Requirements
 
 - Windows 10 / 11
@@ -60,14 +74,14 @@ The Fallout-style skin uses its own colors instead of the button background colo
 
 ## Download
 
-Get `LaunchPanel-v2.3.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
+Get `LaunchPanel-v3.0.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
 
-To update, quit LaunchPanel with Exit in the tray menu, then replace `LaunchPanel.exe` with the new one. Your settings (`LaunchPanel.json`) are kept.
+To update, quit LaunchPanel with Exit in the tray menu, then replace `LaunchPanel.exe` with the new one. Your settings (`LaunchPanel.json`) are kept (v2 settings work as-is in v3).
 
 ## Usage
 
 1. Drag and drop files or folders onto the window to register them.
-2. Click a registered button to open its target. Drag a button to reorder it.
+2. Click a registered button to open its target. Drag a button to reorder it. When there are many items they are split into pages; switch pages with the mouse wheel or by dragging the background left or right.
 3. Right-click a button to edit, delete, change its color, or move it up or down.
 4. Use the gear button to change the skin, window, background, buttons, hotkey, and more.
 5. Drag the empty part of the top bar to move the window. Drag an edge or corner to resize it.
@@ -82,7 +96,7 @@ Settings are saved as `LaunchPanel.json` in the same folder as the executable, s
 - Put the executable in a writable folder (settings cannot be saved in folders such as `C:\Program Files`).
 - Desktop double-click detection uses a low-level mouse hook only while the feature is enabled (input is always passed on, never consumed). Desktop icon positions are read with UI Automation.
 - Because the executable is new and unsigned, some antivirus products may report a false positive based on machine-learning detection.
-- LaunchPanel records when and why the window is shown or hidden (and whether it could come to the front) in `LaunchPanel.log` next to the executable, to help track down cases where it fails to appear or hide.
+- LaunchPanel records the startup time and when and why the window is shown or hidden (and whether it could come to the front) in `LaunchPanel.log` next to the executable, to help track down cases where it fails to appear or hide.
 - LaunchPanel currently supports Windows only.
 
 ## Build
