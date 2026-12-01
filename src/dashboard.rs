@@ -126,9 +126,22 @@ pub fn led(gfx: &Gfx, cx: f32, cy: f32, color: Color) {
         gfx.fill_round(
             Rect::new(cx - d / 2.0, cy - d / 2.0, d, d),
             d / 2.0,
-            color.with_alpha(a),
+            color.with_alpha(color.3 * a),
         );
     }
+}
+
+/// 消えている表示灯 (光の輪を付けず、くぼんだ暗い点とかすかな縁だけ)。
+pub fn led_off(gfx: &Gfx, cx: f32, cy: f32) {
+    let d = 5.0;
+    let r = Rect::new(cx - d / 2.0, cy - d / 2.0, d, d);
+    gfx.fill_round(r, d / 2.0, Color(0.0, 0.0, 0.0, 0.45));
+    gfx.stroke_round(
+        r,
+        d / 2.0,
+        crate::skin::palette().overlay_text.with_alpha(0.08),
+        0.8,
+    );
 }
 
 const TABULAR: TextFx = TextFx {
@@ -186,12 +199,10 @@ fn meter(gfx: &Gfx, r: Rect, name: &str, history: &History, ink: &Ink) {
     const VALUE_W: f32 = 40.0;
     let latest = history.latest();
     let cy = r.y + r.h / 2.0;
-    led(
-        gfx,
-        r.x + 4.0,
-        cy,
-        latest.map_or(ink.faint, |v| ink.load(v)),
-    );
+    match latest {
+        Some(v) => led(gfx, r.x + 4.0, cy, ink.load(v)),
+        None => led_off(gfx, r.x + 4.0, cy),
+    }
     engraved(
         gfx,
         name,
@@ -336,16 +347,11 @@ pub fn output_selector(gfx: &Gfx, label: Rect, buttons: &[OutputButton]) {
     for b in buttons {
         crate::ui::pill(gfx, b.rect, b.hovered && b.available);
         let cy = b.rect.y + b.rect.h / 2.0;
-        led(
-            gfx,
-            b.rect.x + 11.0,
-            cy,
-            if b.current {
-                p.meter
-            } else {
-                p.overlay_text.with_alpha(0.13)
-            },
-        );
+        if b.current {
+            led(gfx, b.rect.x + 11.0, cy, p.meter);
+        } else {
+            led_off(gfx, b.rect.x + 11.0, cy);
+        }
         let text = Rect::new(
             b.rect.x + 20.0,
             b.rect.y,
