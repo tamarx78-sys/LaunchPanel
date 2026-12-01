@@ -97,7 +97,7 @@ impl Ink {
 }
 
 /// 刻印風の文字 (1 段下に暗い影を落とす)。
-fn engraved(gfx: &Gfx, s: &str, r: Rect, color: Color, style: TextStyle, fx: TextFx) {
+pub fn engraved(gfx: &Gfx, s: &str, r: Rect, color: Color, style: TextStyle, fx: TextFx) {
     let shadow = Color(0.0, 0.0, 0.0, 0.55 * color.3.max(0.4));
     gfx.text_fx(s, Rect::new(r.x, r.y + 1.0, r.w, r.h), shadow, style, fx);
     gfx.text_fx(s, r, color, style, fx);
@@ -121,7 +121,7 @@ fn groove_v(gfx: &Gfx, x: f32, y1: f32, y2: f32) {
 }
 
 /// 表示灯 (淡い光の輪と点)。
-fn led(gfx: &Gfx, cx: f32, cy: f32, color: Color) {
+pub fn led(gfx: &Gfx, cx: f32, cy: f32, color: Color) {
     for (d, a) in [(12.0, 0.12), (8.0, 0.25), (5.0, 1.0)] {
         gfx.fill_round(
             Rect::new(cx - d / 2.0, cy - d / 2.0, d, d),
@@ -136,7 +136,7 @@ const TABULAR: TextFx = TextFx {
     tracking: 0.0,
 };
 
-fn tracked(tracking: f32) -> TextFx {
+pub fn tracked(tracking: f32) -> TextFx {
     TextFx {
         tabular: true,
         tracking,
@@ -313,6 +313,53 @@ fn drive(gfx: &Gfx, r: Rect, d: &Drive, ink: &Ink) {
             TextStyle::ReadoutSmall,
             TABULAR,
         );
+    }
+}
+
+/// 下部の出力先の切り替え 1 つ分。
+pub struct OutputButton<'a> {
+    pub rect: Rect,
+    pub name: &'a str,
+    /// いまの出力先 (表示灯が点く)
+    pub current: bool,
+    /// 接続されていて選べる
+    pub available: bool,
+    pub hovered: bool,
+}
+
+/// 下部の出力先の切り替え: 刻印風の「OUTPUT」と、表示灯付きの小さなボタン。
+/// オーディオ機器の入出力セレクターのように、選ばれている側だけ表示灯が点く。
+pub fn output_selector(gfx: &Gfx, label: Rect, buttons: &[OutputButton]) {
+    let p = crate::skin::palette();
+    let dim = p.overlay_text.with_alpha(0.5);
+    engraved(gfx, "OUTPUT", label, dim, TextStyle::Engrave, tracked(1.8));
+    for b in buttons {
+        crate::ui::pill(gfx, b.rect, b.hovered && b.available);
+        let cy = b.rect.y + b.rect.h / 2.0;
+        led(
+            gfx,
+            b.rect.x + 11.0,
+            cy,
+            if b.current {
+                p.meter
+            } else {
+                p.overlay_text.with_alpha(0.13)
+            },
+        );
+        let text = Rect::new(
+            b.rect.x + 20.0,
+            b.rect.y,
+            (b.rect.w - 26.0).max(0.0),
+            b.rect.h,
+        );
+        let color = if !b.available {
+            p.overlay_text.with_alpha(0.35)
+        } else if b.current {
+            p.overlay_text
+        } else {
+            p.overlay_text.with_alpha(0.72)
+        };
+        gfx.text(b.name, text, color, TextStyle::Small);
     }
 }
 

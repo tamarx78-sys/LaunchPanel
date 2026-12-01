@@ -41,6 +41,8 @@ pub const WM_APP_SHOW: u32 = WM_APP + 10;
 pub const WM_APP_SHELL: u32 = WM_APP + 11;
 pub const WM_APP_ICON: u32 = WM_APP + 12;
 pub const WM_APP_DESKTOP: u32 = WM_APP + 13;
+/// オーディオ出力の変更通知 (既定の出力先・接続状態)
+pub const WM_APP_AUDIO: u32 = WM_APP + 17;
 
 const TIMER_GRACE: usize = 1;
 const TIMER_FOOTER: usize = 2;
@@ -118,6 +120,10 @@ enum Hit {
     Item(u64),
     /// 上部の情報エリア (左右のドラッグでページ切替)
     Info,
+    /// 下部の出力先の切り替え (0 = A、1 = B)
+    Audio(usize),
+    /// 出力先が未設定の時の「設定する」
+    AudioSetup,
     /// アイテム領域のアイテムがない所 (左右のドラッグでページ切替)
     Background,
     PagePrev,
@@ -260,6 +266,11 @@ pub struct App {
     dash: layout::Dash,
     /// 情報エリアの高さ (出さない時は 0)
     info_h: f32,
+    /// オーディオ出力の切り替え (表示しない設定なら None) と、表示用の状態
+    audio: Option<crate::platform::audio::Audio>,
+    audio_current: Option<String>,
+    audio_available: [bool; 2],
+    audio_names: [String; 2],
 }
 
 impl App {
@@ -330,6 +341,10 @@ impl App {
             stats: Default::default(),
             dash: layout::dashboard(0.0, 0),
             info_h: 0.0,
+            audio: None,
+            audio_current: None,
+            audio_available: [false; 2],
+            audio_names: Default::default(),
         });
         for item in config.items {
             app.push_entry(item);
@@ -386,6 +401,7 @@ impl App {
         }
         self.place_initially();
         self.apply_shadow();
+        self.apply_audio();
         self.apply_look();
 
         let h = &self.settings.hotkey;
@@ -823,6 +839,114 @@ impl App {
         self.invalidate();
     }
 
+    // ───────────── オーディオ出力 ─────────────
+
+    /// 設定に合わせて出力先の監視を始める・止める。
+    fn apply_audio(&mut self) {
+        let enabled = self.settings.audio.enabled;
+        if enabled && self.audio.is_none() {
+            self.audio = crate::platform::audio::Audio::new(self.hwnd, WM_APP_AUDIO);
+            if self.audio.is_none() {
+                crate::log::write("オーディオ出力の一覧を取得できません");
+            }
+        } else if !enabled {
+            self.audio = None;
+        }
+        self.refresh_audio();
+    }
+
+    /// いまの既定の出力先と、各切り替え先の接続状態・表示名を読み直す
+    /// (Windows 側での変更・切り替えの失敗のどちらでも、表示を実際の状態に合わせる)。
+    fn refresh_audio(&mut self) {
+        let Some(audio) = &self.audio else {
+            self.audio_current = None;
+            return;
+        };
+        self.audio_current = audio.default_output();
+        for (i, d) in self.settings.audio.devices.iter().enumerate() {
+            self.audio_available[i] = audio.is_available(&d.id);
+            self.audio_names[i] = if !d.name.is_empty() {
+                d.name.clone()
+            } else {
+                audio
+                    .name_of(&d.id)
+                    .map(|n| crate::platform::audio::short_name(&n))
+                    .unwrap_or_else(|| ["出力 A", "出力 B"][i].to_owned())
+            };
+        }
+        self.invalidate();
+    }
+
+    /// 出力先が設定されているか (どちらか一方でも)。
+    fn audio_configured(&self) -> bool {
+        self.settings.audio.devices.iter().any(|d| !d.id.is_empty())
+    }
+
+    /// 下部の出力先の切り替えの配置 (「OUTPUT」の位置と、各ボタン)。表示しない時は None。
+    /// 未設定の時はボタンを 1 つ (設定を開く) だけ返す。
+    fn audio_parts(&self) -> Option<(Rect, Vec<(Hit, Rect)>)> {
+        self.audio.as_ref()?;
+        let gfx = &self.gfx;
+        let (h, y) = (24.0, self.height - 8.0 - 24.0);
+        let label_w = 62.0;
+        let names: Vec<(Hit, String)> = if self.audio_configured() {
+            (0..2)
+                .filter(|&i| !self.settings.audio.devices[i].id.is_empty())
+                .map(|i| (Hit::Audio(i), self.audio_names[i].clone()))
+                .collect()
+        } else {
+            vec![(Hit::AudioSetup, "出力デバイスを設定...".to_owned())]
+        };
+        let gap = 6.0;
+        let room = (self.width - 16.0 - label_w - gap * names.len() as f32).max(0.0);
+        let widths: Vec<f32> = names
+            .iter()
+            .map(|(_, n)| (gfx.measure_small(n) + 34.0).min(room / names.len() as f32))
+            .collect();
+        let total = label_w + widths.iter().map(|w| w + gap).sum::<f32>() - gap;
+        let mut x = ((self.width - total) / 2.0).max(8.0);
+        let label = Rect::new(x, y, label_w - 8.0, h);
+        x += label_w;
+        let buttons = names
+            .iter()
+            .zip(&widths)
+            .map(|((hit, _), &w)| {
+                let r = Rect::new(x, y, w, h);
+                x += w + gap;
+                (*hit, r)
+            })
+            .collect();
+        Some((label, buttons))
+    }
+
+    /// 出力先のボタンを押した。選ばれていない側なら切り替え、選ばれている側ならもう一方へ切り替える
+    /// (どちらを押しても 1 回で切り替わる)。
+    fn switch_audio(&mut self, i: usize) {
+        let Some(audio) = &self.audio else { return };
+        let devices = &self.settings.audio.devices;
+        let current = self.audio_current.as_deref();
+        let other = 1 - i;
+        let target = if current == Some(devices[i].id.as_str()) && !devices[other].id.is_empty() {
+            other
+        } else {
+            i
+        };
+        let (id, name) = (devices[target].id.clone(), self.audio_names[target].clone());
+        if current == Some(id.as_str()) {
+            return;
+        }
+        if !audio.is_available(&id) {
+            self.refresh_audio();
+            self.show_footer(&format!("{name} は接続されていません"));
+            return;
+        }
+        let ok = audio.set_default(&id);
+        self.refresh_audio();
+        if !ok {
+            self.show_footer("出力先を切り替えられませんでした (LaunchPanel.log を参照)");
+        }
+    }
+
     // ───────────── ページ ─────────────
 
     /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
@@ -920,6 +1044,13 @@ impl App {
             }
             return Hit::Caption;
         }
+        if y >= self.height - FOOTER
+            && let Some((_, buttons)) = self.audio_parts()
+            && self.footer.is_none()
+            && let Some((hit, _)) = buttons.iter().find(|(_, r)| r.contains(x, y))
+        {
+            return *hit;
+        }
         if self.info_h > 0.0 && self.info_rect().contains(x, y) {
             return Hit::Info;
         }
@@ -989,7 +1120,9 @@ impl App {
             | Hit::Pin
             | Hit::PagePrev
             | Hit::PageNext
-            | Hit::PageDot(_)) => h,
+            | Hit::PageDot(_)
+            | Hit::Audio(_)
+            | Hit::AudioSetup) => h,
             _ => Hit::None,
         };
         if hit != self.hover {
@@ -1098,7 +1231,8 @@ impl App {
                 self.pinned = !self.pinned;
                 self.invalidate();
             }
-            Hit::Gear => self.open_settings(),
+            Hit::Gear | Hit::AudioSetup => self.open_settings(),
+            Hit::Audio(i) => self.switch_audio(i),
             Hit::PagePrev => self.go_page(self.page as isize - 1),
             Hit::PageNext => self.go_page(self.page as isize + 1),
             Hit::PageDot(i) => self.go_page(i as isize),
@@ -1602,6 +1736,9 @@ impl App {
                 (None, false) => {}
             }
         }
+        if old.audio != self.settings.audio {
+            self.apply_audio();
+        }
         if old.desktop_double_click != self.settings.desktop_double_click {
             if self.settings.desktop_double_click {
                 if !desktop::start(on_desktop_double_click) {
@@ -1793,12 +1930,60 @@ impl App {
             self.draw_pager();
         }
 
-        // 下部の案内
-        let footer = self.footer.as_deref().unwrap_or(FOOTER_HINT);
-        let fw = (gfx.measure_small(footer) + 16.0).min(self.width - 16.0);
-        let fr = Rect::new((self.width - fw) / 2.0, self.height - 8.0 - 24.0, fw, 24.0);
-        crate::ui::pill(gfx, fr, false);
-        gfx.text(footer, fr.inset(6.0, 0.0), overlay_text, TextStyle::Small);
+        // 下部: 一時的なお知らせ、出力先の切り替え、または (切り替えを使わない時は従来どおり) 案内
+        let selector = self.audio_parts();
+        let message = match (&self.footer, &selector) {
+            (Some(m), _) => Some(m.as_str()),
+            (None, None) => Some(FOOTER_HINT),
+            (None, Some(_)) => None,
+        };
+        if let Some(text) = message {
+            let fw = (gfx.measure_small(text) + 16.0).min(self.width - 16.0);
+            let fr = Rect::new((self.width - fw) / 2.0, self.height - 8.0 - 24.0, fw, 24.0);
+            crate::ui::pill(gfx, fr, false);
+            gfx.text(text, fr.inset(6.0, 0.0), overlay_text, TextStyle::Small);
+        } else if let Some((label, buttons)) = &selector {
+            let ids = &self.settings.audio.devices;
+            let parts: Vec<crate::dashboard::OutputButton> = buttons
+                .iter()
+                .map(|(hit, r)| {
+                    let (name, current, available) = match *hit {
+                        Hit::Audio(i) => (
+                            self.audio_names[i].as_str(),
+                            self.audio_current.as_deref() == Some(ids[i].id.as_str()),
+                            self.audio_available[i],
+                        ),
+                        _ => ("出力デバイスを設定...", false, true),
+                    };
+                    crate::dashboard::OutputButton {
+                        rect: *r,
+                        name,
+                        current,
+                        available,
+                        hovered: self.hover == *hit,
+                    }
+                })
+                .collect();
+            crate::dashboard::output_selector(gfx, *label, &parts);
+        }
+        // 出力先の切り替えを使う時は、案内はアイテムが無い時だけアイテム領域の中央に出す
+        if selector.is_some() && self.entries.is_empty() {
+            let area = self.item_area();
+            let fw = (gfx.measure_small(FOOTER_HINT) + 16.0).min(self.width - 16.0);
+            let fr = Rect::new(
+                (self.width - fw) / 2.0,
+                area.y + (area.h - 24.0) / 2.0,
+                fw,
+                24.0,
+            );
+            crate::ui::pill(gfx, fr, false);
+            gfx.text(
+                FOOTER_HINT,
+                fr.inset(6.0, 0.0),
+                overlay_text,
+                TextStyle::Small,
+            );
+        }
 
         // ドラッグ中のボタン (掴んだ位置関係を保ってカーソルへ追従)
         if let Some(d) = &self.drag
@@ -2065,6 +2250,7 @@ impl App {
                 return None;
             }
             WM_APP_ICON => self.on_icons(),
+            WM_APP_AUDIO => self.refresh_audio(),
             WM_APP_DESKTOP => self.show_at(wparam.0 as i32, lparam.0 as i32),
             crate::settings::WM_APP_SETTINGS => self.on_settings_closed(wparam.0 == 1),
             crate::settings::WM_APP_PREVIEW => {

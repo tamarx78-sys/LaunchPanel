@@ -24,6 +24,7 @@ mod render;
 mod services;
 mod settings;
 mod skin;
+mod textbox;
 mod ui;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

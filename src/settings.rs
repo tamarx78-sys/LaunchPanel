@@ -43,6 +43,11 @@ const CTRL_H: f32 = 30.0;
 const FOOTER: f32 = 60.0;
 const PICKER_W: f32 = 268.0;
 const SV_H: f32 = 150.0;
+/// 出力先の表示名の入力欄の子ウィンドウ ID (A・B の順)
+const NAME_EDIT_ID: usize = 200;
+/// 出力先の選択メニューの「選択しない」のコマンド ID (デバイスは 1 から)
+const NO_DEVICE_COMMAND: usize = 1000;
+
 /// 「ボタンの形」の選択肢の並び (`T::Shape` の番号)
 const SHAPES: [ButtonShape; 2] = [ButtonShape::Wide, ButtonShape::Square];
 
@@ -121,6 +126,11 @@ enum T {
     Dashboard,
     /// 表示するドライブ ([`SettingsDialog::drives`] の番号)
     Drive(usize),
+    /// 下部のオーディオ出力の切り替えの表示
+    Audio,
+    /// 切り替え先のデバイス (0 = A、1 = B) と、その表示名の入力欄の枠
+    AudioDevice(usize),
+    AudioName(usize),
     Ok,
     Cancel,
     // 色の選択パネル (クライアント座標)
@@ -189,6 +199,12 @@ struct SettingsDialog {
     finished: bool,
     /// 開いた時に存在したドライブ (情報エリアに表示するドライブの選択肢)
     drives: Vec<(char, crate::monitor::DriveKind)>,
+    /// 開いた時に接続されていた再生デバイス (出力先の選択肢)
+    outputs: Vec<crate::platform::audio::Output>,
+    /// 出力先 A・B の表示名の入力欄 (Windows 標準の EDIT) と、その字体・背景
+    name_edits: [HWND; 2],
+    edit_font: windows::Win32::Graphics::Gdi::HFONT,
+    edit_brush: windows::Win32::Graphics::Gdi::HBRUSH,
 }
 
 impl SettingsDialog {
@@ -200,7 +216,15 @@ impl SettingsDialog {
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
-        Self {
+        let name_edits = [0, 1].map(|i| {
+            crate::textbox::create(
+                hwnd,
+                NAME_EDIT_ID + i,
+                &current.audio.devices[i].name,
+                "空欄ならデバイス名",
+            )
+        });
+        let mut dialog = Self {
             hwnd,
             owner,
             draft: current,
@@ -220,7 +244,18 @@ impl SettingsDialog {
             tracking_leave: false,
             finished: false,
             drives: crate::monitor::available_drives(),
-        }
+            outputs: crate::platform::audio::outputs(),
+            name_edits,
+            edit_font: Default::default(),
+            // SAFETY: 入力欄の背景のブラシ (閉じる時に解放する)
+            edit_brush: unsafe {
+                windows::Win32::Graphics::Gdi::CreateSolidBrush(crate::textbox::colorref(
+                    ui::pal().control,
+                ))
+            },
+        };
+        dialog.update_edit_font();
+        dialog
     }
 
     fn invalidate(&self) {
@@ -407,6 +442,48 @@ impl SettingsDialog {
             &mut y,
             "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
             ui::pal().muted,
+        );
+        y += 12.0;
+
+        // オーディオ出力の切り替え
+        heading(&mut l, &mut y, "オーディオ出力の切り替え");
+        row(
+            &mut l,
+            &mut y,
+            "下部に出力先の切り替えを表示",
+            T::Audio,
+            46.0,
+            24.0,
+        );
+        for (i, ab) in ["A", "B"].iter().enumerate() {
+            row(
+                &mut l,
+                &mut y,
+                &format!("出力デバイス {ab}"),
+                T::AudioDevice(i),
+                240.0,
+                CTRL_H,
+            );
+            row(
+                &mut l,
+                &mut y,
+                &format!("{ab} の表示名"),
+                T::AudioName(i),
+                240.0,
+                CTRL_H,
+            );
+        }
+        caption(
+            &mut l,
+            &mut y,
+            "下部のボタンで Windows の既定の出力先 (通常・マルチメディア・通信) を切り替えます。スピーカー・ヘッドホン・USB DAC・HDMI など任意の 2 つを選べ、デバイスは名前ではなく固有の ID で覚えます。表示灯が点いている側がいまの出力先で、Windows 側で変えた場合も反映します。",
+            ui::pal().muted,
+        );
+        caption(
+            &mut l,
+            &mut y,
+            "既定の出力先の変更には Windows の非公開の仕組みを使っています (多くの切り替えツールと同じ)。Windows の更新で切り替えられなくなった場合も、表示は実際の出力先に合わせます。",
+            ui::pal().warning,
         );
         y += 12.0;
 
@@ -684,6 +761,7 @@ impl SettingsDialog {
         match t {
             T::ShadowOpacity => self.draft.window.shadow,
             T::Drive(_) => self.draft.dashboard.enabled,
+            T::AudioDevice(_) | T::AudioName(_) => self.draft.audio.enabled,
             // ぼかしは壁紙ぼかしか背景画像の時だけ効く
             T::Blur => {
                 !self.draft.background_image.is_empty()
@@ -759,6 +837,122 @@ impl SettingsDialog {
         if let Some(r) = self.control_rect(t) {
             self.set_percent(t, (ui::slider_frac(r, x) * 100.0).round() as i32);
         }
+    }
+
+    /// 出力先の選択欄に出す名前。
+    fn output_label(&self, i: usize) -> String {
+        let id = &self.draft.audio.devices[i].id;
+        if id.is_empty() {
+            return "選択しない".into();
+        }
+        match self.outputs.iter().find(|o| &o.id == id) {
+            Some(o) => o.name.clone(),
+            None => {
+                let name = &self.draft.audio.devices[i].name;
+                format!(
+                    "(未接続) {}",
+                    if name.is_empty() {
+                        "デバイス"
+                    } else {
+                        name
+                    }
+                )
+            }
+        }
+    }
+
+    /// 出力先 `i` のデバイスを一覧から選ぶ。表示名が空なら、デバイス名の短い形を入れる。
+    fn choose_output(&mut self, i: usize, anchor: Rect) {
+        let s = window::scale(self.hwnd);
+        let mut pt = POINT {
+            x: (anchor.x * s) as i32,
+            y: ((anchor.y + anchor.h) * s) as i32,
+        };
+        let current = self.draft.audio.devices[i].id.clone();
+        // SAFETY: メニューは関数内で生成・破棄する
+        let cmd = unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (n, o) in self.outputs.iter().enumerate() {
+                let flags = if o.id == current {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let label = crate::platform::wide::to_wide(&o.name);
+                // コマンド ID 0 は「選ばなかった」なので 1 から
+                let _ = AppendMenuW(menu, flags, n + 1, PCWSTR(label.as_ptr()));
+            }
+            if self.outputs.is_empty() {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    w!("接続中の再生デバイスがありません"),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let none = if current.is_empty() {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, none, NO_DEVICE_COMMAND, w!("選択しない"));
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            cmd.0 as usize
+        };
+        if cmd == NO_DEVICE_COMMAND {
+            self.draft.audio.devices[i].id.clear();
+        } else if let Some(o) = cmd.checked_sub(1).and_then(|n| self.outputs.get(n)) {
+            self.draft.audio.devices[i].id = o.id.clone();
+            if crate::textbox::text(self.name_edits[i]).is_empty() {
+                crate::textbox::set_text(
+                    self.name_edits[i],
+                    &crate::platform::audio::short_name(&o.name),
+                );
+            }
+        }
+    }
+
+    /// 表示名の入力欄を、描いた枠に合わせて置く (スクロールで見えない時・色の選択中は隠す)。
+    fn place_name_edits(&self, layout: &Layout) {
+        let s = window::scale(self.hwnd);
+        let view = self.content_view();
+        for (t, r) in &layout.controls {
+            let T::AudioName(i) = *t else { continue };
+            let r = self.view(*r);
+            let visible = self.picker.is_none() && r.y >= view.y && r.y + r.h <= view.y + view.h;
+            crate::textbox::place(self.name_edits[i], r, s, visible);
+            // SAFETY: 自分の子ウィンドウの有効・無効の切り替え
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                    self.name_edits[i],
+                    self.draft.audio.enabled,
+                );
+            }
+        }
+    }
+
+    /// 入力欄の字体を、描画と同じ字体・いまの DPI で作り直す。
+    fn update_edit_font(&mut self) {
+        let family = self
+            .gfx
+            .as_ref()
+            .map_or("Segoe UI".to_owned(), |g| g.font_family().to_owned());
+        let font = crate::textbox::font(window::scale(self.hwnd), &family);
+        for e in self.name_edits {
+            crate::textbox::set_font(e, font);
+        }
+        crate::textbox::delete_font(std::mem::replace(&mut self.edit_font, font));
     }
 
     /// 情報エリアに表示するドライブか。選んでいない (自動) 時は固定ドライブ。
@@ -1000,6 +1194,11 @@ impl SettingsDialog {
     }
 
     fn on_down(&mut self, x: f32, y: f32) {
+        // 入力欄の外を押したら、Enter・Esc をダイアログで受けられるようフォーカスを戻す
+        // SAFETY: 自分のウィンドウへのフォーカス移動
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+        }
         let Some(t) = self.hit(x, y) else {
             if self.picker.is_some() {
                 self.picker = None; // パネルの外を押したら閉じる
@@ -1091,6 +1290,21 @@ impl SettingsDialog {
             T::Desktop => self.draft.desktop_double_click = !self.draft.desktop_double_click,
             T::Dashboard => self.draft.dashboard.enabled = !self.draft.dashboard.enabled,
             T::Drive(i) => self.toggle_drive(i),
+            T::Audio => self.draft.audio.enabled = !self.draft.audio.enabled,
+            T::AudioDevice(i) => {
+                if let Some(a) = anchor {
+                    self.choose_output(i, a);
+                }
+            }
+            T::AudioName(i) => {
+                // 枠を押したら入力欄へ
+                // SAFETY: 自分の子ウィンドウへのフォーカス移動
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        self.name_edits[i],
+                    ));
+                }
+            }
             T::Browse | T::DropZone => self.browse_background(),
             T::Clear => {
                 self.draft.background_image.clear();
@@ -1158,6 +1372,9 @@ impl SettingsDialog {
         }
         self.finished = true;
         if ok {
+            for (i, e) in self.name_edits.iter().enumerate() {
+                self.draft.audio.devices[i].name = crate::textbox::text(*e);
+            }
             RESULT.with(|r| *r.borrow_mut() = Some(self.draft.clone()));
         }
         // SAFETY: 本体への通知とダイアログの破棄
@@ -1170,6 +1387,14 @@ impl SettingsDialog {
             );
         }
         dialog::close(self.hwnd);
+        // 入力欄はダイアログと一緒に破棄されたので、字体と背景のブラシを解放する
+        crate::textbox::delete_font(std::mem::take(&mut self.edit_font));
+        // SAFETY: 自分で作ったブラシの解放
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
+                windows::Win32::Graphics::Gdi::HGDIOBJ(self.edit_brush.0),
+            );
+        }
     }
 
     // ───────────── 描画 ─────────────
@@ -1220,6 +1445,7 @@ impl SettingsDialog {
         }
 
         self.draw_picker();
+        self.place_name_edits(&layout);
         if let Some(gfx) = &mut self.gfx {
             gfx.end();
         }
@@ -1245,6 +1471,22 @@ impl SettingsDialog {
             T::Bold => ui::switch(gfx, r, d.item_button.bold_text, st),
             T::Desktop => ui::switch(gfx, r, d.desktop_double_click, st),
             T::Dashboard => ui::switch(gfx, r, d.dashboard.enabled, st),
+            T::Audio => ui::switch(gfx, r, d.audio.enabled, st),
+            T::AudioDevice(i) => ui::dropdown(gfx, r, &self.output_label(i), st),
+            T::AudioName(_) => {
+                // 入力欄 (Windows 標準の EDIT) の枠
+                gfx.fill_round(r, ui::rad(6.0), ui::pal().control);
+                gfx.stroke_round(
+                    r,
+                    ui::rad(6.0),
+                    if st.hover && !st.disabled {
+                        ui::pal().accent
+                    } else {
+                        ui::pal().border
+                    },
+                    1.0,
+                );
+            }
             T::Drive(i) => {
                 let (letter, _) = self.drives[i];
                 ui::toggle(gfx, r, &format!("{letter}:"), self.drive_shown(i), st);
@@ -1515,6 +1757,22 @@ impl Dialog for SettingsDialog {
                 }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_CTLCOLOREDIT => {
+                // 入力欄を暗い配色にする
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                // SAFETY: 渡された DC への色設定
+                unsafe {
+                    windows::Win32::Graphics::Gdi::SetTextColor(
+                        hdc,
+                        crate::textbox::colorref(ui::pal().text),
+                    );
+                    windows::Win32::Graphics::Gdi::SetBkColor(
+                        hdc,
+                        crate::textbox::colorref(ui::pal().control),
+                    );
+                }
+                return Some(LRESULT(self.edit_brush.0 as isize));
+            }
             WM_SIZE => {
                 let (w, h) = window::client_size(lparam);
                 if let Some(g) = &self.gfx {
@@ -1529,6 +1787,7 @@ impl Dialog for SettingsDialog {
                 if let Some(g) = &self.gfx {
                     g.set_dpi((wparam.0 & 0xFFFF) as u32);
                 }
+                self.update_edit_font();
                 // SAFETY: WM_DPICHANGED の lParam
                 unsafe { window::apply_suggested_rect(hwnd, lparam) };
             }

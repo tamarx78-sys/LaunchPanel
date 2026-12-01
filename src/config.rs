@@ -239,6 +239,23 @@ pub struct DashboardSettings {
     pub drives: Vec<char>,
 }
 
+/// オーディオ出力の切り替え先 1 つ。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AudioDevice {
+    /// Windows のデバイスの固有 ID (空なら未選択)
+    pub id: String,
+    /// 下部に表示する名前 (空ならデバイス名から)
+    pub name: String,
+}
+
+/// 下部のオーディオ出力の切り替え。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AudioSettings {
+    /// 旧設定では項目がないので表示しない (下部は従来どおりの案内)
+    pub enabled: bool,
+    pub devices: [AudioDevice; 2],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub window: WindowSettings,
@@ -255,6 +272,7 @@ pub struct Settings {
     /// スキンの id ([`crate::skin::SKINS`])。知らない id は既定のスキンとして読む
     pub skin: String,
     pub dashboard: DashboardSettings,
+    pub audio: AudioSettings,
 }
 
 impl Default for Settings {
@@ -270,6 +288,7 @@ impl Default for Settings {
             desktop_double_click: false,
             skin: crate::skin::default_id().to_owned(),
             dashboard: DashboardSettings::default(),
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -371,6 +390,9 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         .filter(|id| crate::skin::index_of(id).is_some())
         .unwrap_or(crate::skin::default_id())
         .to_owned();
+    if let Some(Value::Object(a)) = node.get("audio") {
+        read_audio(a, &mut s.audio);
+    }
     if let Some(Value::Object(d)) = node.get("dashboard") {
         s.dashboard.enabled = boolean(d.get("enabled")).unwrap_or(false);
         if let Some(Value::Array(drives)) = d.get("drives") {
@@ -378,6 +400,18 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
                 let mut c = v.as_str()?.chars();
                 c.next()
             }));
+        }
+    }
+}
+
+fn read_audio(node: &Map<String, Value>, a: &mut AudioSettings) {
+    a.enabled = boolean(node.get("enabled")).unwrap_or(false);
+    if let Some(Value::Array(devices)) = node.get("devices") {
+        for (slot, v) in a.devices.iter_mut().zip(devices) {
+            if let Value::Object(d) = v {
+                slot.id = string(d.get("id")).unwrap_or_default().trim().to_owned();
+                slot.name = string(d.get("name")).unwrap_or_default().trim().to_owned();
+            }
         }
     }
 }
@@ -495,6 +529,10 @@ pub fn serialize(config: &Config) -> String {
             },
             "desktop_double_click": s.desktop_double_click,
             "skin": s.skin,
+            "audio": {
+                "enabled": s.audio.enabled,
+                "devices": s.audio.devices.iter().map(|d| json!({ "id": d.id, "name": d.name })).collect::<Vec<_>>(),
+            },
             "dashboard": {
                 "enabled": s.dashboard.enabled,
                 "drives": s.dashboard.drives.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
@@ -642,6 +680,19 @@ mod tests {
         };
         c.settings.desktop_double_click = true;
         c.settings.skin = "fallout".into();
+        c.settings.audio = AudioSettings {
+            enabled: true,
+            devices: [
+                AudioDevice {
+                    id: "{0.0.0.00000000}.{aaaa}".into(),
+                    name: "SPEAKER".into(),
+                },
+                AudioDevice {
+                    id: "{0.0.0.00000000}.{bbbb}".into(),
+                    name: "ヘッドホン".into(),
+                },
+            ],
+        };
         c.settings.dashboard = DashboardSettings {
             enabled: true,
             drives: vec!['C', 'E'],
@@ -673,6 +724,7 @@ mod tests {
         assert_eq!(c.settings.window.square_width, DEFAULT_SQUARE_WIDTH);
         assert!(!c.settings.window.remember_page);
         assert_eq!(c.settings.dashboard, DashboardSettings::default());
+        assert_eq!(c.settings.audio, AudioSettings::default());
         assert_eq!(c.settings.window.column_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_height(), 600.0);
@@ -823,6 +875,18 @@ mod tests {
         .unwrap();
         assert!(c.settings.dashboard.enabled);
         assert_eq!(c.settings.dashboard.drives, vec!['C', 'D', 'E']);
+    }
+
+    #[test]
+    fn audio_devices_tolerate_bad_values() {
+        let (c, _) = parse(
+            r#"{"settings":{"audio":{"enabled":true,"devices":[{"id":" X ","name":5},"bad",{"id":"Y"}]}}}"#,
+        )
+        .unwrap();
+        assert!(c.settings.audio.enabled);
+        assert_eq!(c.settings.audio.devices[0].id, "X");
+        assert_eq!(c.settings.audio.devices[0].name, "");
+        assert_eq!(c.settings.audio.devices[1], AudioDevice::default());
     }
 
     #[test]
