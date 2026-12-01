@@ -39,6 +39,28 @@ fn timestamp() -> String {
     )
 }
 
+/// プロセスが始まってからの経過時間 (ミリ秒)。起動時間の計測用。取れなければ None。
+pub fn since_process_start_ms() -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    let (mut created, mut exit, mut kernel, mut user) = Default::default();
+    // SAFETY: 自プロセスの時刻の取得のみ
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .ok()?;
+        // FILETIME は 100 ns 単位
+        Some(ticks(GetSystemTimeAsFileTime()).saturating_sub(ticks(created)) / 10_000)
+    }
+}
+
 /// 環境変数 LAUNCHPANEL_DEBUG=1 の時だけ書く診断ログ (復帰やフォーカスの判断の追跡用)。
 pub fn debug(message: &str) {
     static ENABLED: OnceLock<bool> = OnceLock::new();

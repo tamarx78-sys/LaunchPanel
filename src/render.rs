@@ -104,6 +104,29 @@ pub enum TextStyle {
     Value,
     /// 補足説明 (左寄せ・上揃え・折り返し)
     Caption,
+    /// 正方形ボタンの名前 (中央寄せ・上揃え・折り返し・末尾省略)。大きさは [`Gfx::tile_text`] で指定する
+    Tile,
+    TileBold,
+    // ── 情報エリア (スキンの表示用の字体) ──
+    /// 時計の時・分 (細字・大)
+    Dial,
+    /// 時計の秒など、大きな数字に添える数字 (細字)
+    DialSmall,
+    /// 刻印風の小さな見出し (左寄せ・やや太字)
+    Engrave,
+    /// 計器の数値 (右寄せ)
+    Readout,
+    /// ドライブの空き容量 (右寄せ・小)
+    ReadoutSmall,
+}
+
+/// 文字の付加的な描き方 ([`Gfx::text_fx`])。
+#[derive(Clone, Copy, Default)]
+pub struct TextFx {
+    /// 数字の幅を揃える (値が変わっても位置が揺れない)
+    pub tabular: bool,
+    /// 字間 (DIP)。刻印風の見出しに使う
+    pub tracking: f32,
 }
 
 /// 作った時のレンダーターゲットの世代とスキンを表す値付きのビットマップ ([`Gfx::refresh_bitmap`] で更新する)。
@@ -119,20 +142,36 @@ struct Fonts {
     label: IDWriteTextFormat,
     value: IDWriteTextFormat,
     caption: IDWriteTextFormat,
+    tile: IDWriteTextFormat,
+    tile_bold: IDWriteTextFormat,
+    dial: IDWriteTextFormat,
+    dial_small: IDWriteTextFormat,
+    engrave: IDWriteTextFormat,
+    readout: IDWriteTextFormat,
+    readout_small: IDWriteTextFormat,
+}
+
+/// `candidates` のうち最初にインストールされている字体 (無ければ先頭、空なら Segoe UI)。
+fn pick_font(dwrite: &IDWriteFactory, candidates: &[&str]) -> String {
+    candidates
+        .iter()
+        .find(|f| has_font(dwrite, f))
+        .or(candidates.first())
+        .copied()
+        .unwrap_or("Segoe UI")
+        .to_owned()
 }
 
 impl Fonts {
-    /// `candidates` のうち最初にインストールされている字体で作る。
-    fn new(dwrite: &IDWriteFactory, candidates: &[&str]) -> Result<Self> {
-        let family = candidates
-            .iter()
-            .find(|f| has_font(dwrite, f))
-            .or(candidates.first())
-            .copied()
-            .unwrap_or("Segoe UI")
-            .to_owned();
+    /// スキンの字体の候補のうち、最初にインストールされているもので作る。
+    fn new(dwrite: &IDWriteFactory, palette: &crate::skin::Palette) -> Result<Self> {
+        let family = pick_font(dwrite, palette.fonts);
         let wide = crate::platform::wide::to_wide(&family);
         let ui = PCWSTR(wide.as_ptr());
+        let display_wide =
+            crate::platform::wide::to_wide(&pick_font(dwrite, palette.display_fonts));
+        let display = PCWSTR(display_wide.as_ptr());
+        let right = DWRITE_TEXT_ALIGNMENT_TRAILING;
         let (left, center) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
         let (normal, bold) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_BOLD);
         // SAFETY: テキスト書式の生成 (wide は呼び出し中有効)
@@ -145,9 +184,49 @@ impl Fonts {
                 label: text_format(dwrite, ui, normal, 13.0, left, false)?,
                 value: text_format(dwrite, ui, normal, 13.0, center, false)?,
                 caption: text_format(dwrite, ui, normal, 12.0, left, true)?,
+                tile: text_format(dwrite, ui, normal, 12.0, center, true)?,
+                tile_bold: text_format(dwrite, ui, bold, 12.0, center, true)?,
+                dial: text_format(dwrite, display, DWRITE_FONT_WEIGHT_LIGHT, 30.0, left, false)?,
+                dial_small: text_format(
+                    dwrite,
+                    display,
+                    DWRITE_FONT_WEIGHT_LIGHT,
+                    15.0,
+                    left,
+                    false,
+                )?,
+                engrave: text_format(
+                    dwrite,
+                    display,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    9.5,
+                    left,
+                    false,
+                )?,
+                readout: text_format(
+                    dwrite,
+                    display,
+                    DWRITE_FONT_WEIGHT_LIGHT,
+                    16.0,
+                    right,
+                    false,
+                )?,
+                readout_small: text_format(dwrite, display, normal, 11.0, right, false)?,
                 family,
             };
-            for t in [&f.item, &f.item_bold, &f.label, &f.value, &f.small] {
+            // 正方形ボタンの名前は文字単位でも折り返す (長い英単語が枠からはみ出さないように)
+            for t in [&f.tile, &f.tile_bold] {
+                t.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            }
+            for t in [
+                &f.item,
+                &f.item_bold,
+                &f.label,
+                &f.value,
+                &f.small,
+                &f.tile,
+                &f.tile_bold,
+            ] {
                 let sign = dwrite.CreateEllipsisTrimmingSign(t)?;
                 t.SetTrimming(
                     &DWRITE_TRIMMING {
@@ -173,6 +252,8 @@ pub struct Gfx {
     /// 字体を作った時のスキンの番号
     fonts_skin: usize,
     glyph: IDWriteTextFormat,
+    /// 数字の幅を揃える字形の指定 ([`TextFx::tabular`])
+    tabular: Option<IDWriteTypography>,
     /// レンダーターゲットを作り直すたびに増える。ビットマップはこの世代のものだけ有効
     pub generation: u64,
 }
@@ -199,7 +280,14 @@ impl Gfx {
                 false,
             )?;
             let fonts_skin = crate::skin::current_index();
-            let fonts = Fonts::new(&dwrite, crate::skin::palette().fonts)?;
+            let fonts = Fonts::new(&dwrite, crate::skin::palette())?;
+            let tabular = dwrite.CreateTypography().ok().filter(|t| {
+                t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                })
+                .is_ok()
+            });
             Ok(Self {
                 d2d,
                 dwrite,
@@ -209,6 +297,7 @@ impl Gfx {
                 fonts,
                 fonts_skin,
                 glyph,
+                tabular,
                 generation: 0,
             })
         }
@@ -225,7 +314,7 @@ impl Gfx {
         if skin == self.fonts_skin {
             return;
         }
-        match Fonts::new(&self.dwrite, crate::skin::palette().fonts) {
+        match Fonts::new(&self.dwrite, crate::skin::palette()) {
             Ok(f) => self.fonts = f,
             Err(e) => crate::log::write(&format!("スキンの字体を作れません: {e}")),
         }
@@ -242,6 +331,13 @@ impl Gfx {
             TextStyle::Label => &self.fonts.label,
             TextStyle::Value => &self.fonts.value,
             TextStyle::Caption => &self.fonts.caption,
+            TextStyle::Tile => &self.fonts.tile,
+            TextStyle::TileBold => &self.fonts.tile_bold,
+            TextStyle::Dial => &self.fonts.dial,
+            TextStyle::DialSmall => &self.fonts.dial_small,
+            TextStyle::Engrave => &self.fonts.engrave,
+            TextStyle::Readout => &self.fonts.readout,
+            TextStyle::ReadoutSmall => &self.fonts.readout_small,
         }
     }
 
@@ -393,6 +489,180 @@ impl Gfx {
                     DWRITE_MEASURING_MODE_NATURAL,
                 )
             };
+        }
+    }
+
+    /// 文字の大きさと行の高さを指定して描く (正方形ボタンの名前用)。`r` からはみ出す行は描かず、
+    /// 最後に収まる行の末尾を省略記号にする。
+    pub fn tile_text(
+        &self,
+        s: &str,
+        r: Rect,
+        color: Color,
+        style: TextStyle,
+        size: f32,
+        line_height: f32,
+    ) {
+        let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
+            return;
+        };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        unsafe {
+            let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
+            else {
+                return;
+            };
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            let _ = layout.SetFontSize(size, all);
+            // 行の高さを固定して、字体によらず決まった行数が収まるようにする
+            let _ = layout.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                line_height,
+                line_height * 0.8,
+            );
+            t.DrawTextLayout(
+                windows_numerics::Vector2 { X: r.x, Y: r.y },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+
+    /// 字形の指定 ([`TextFx`]) を付けたテキストレイアウト。
+    fn fx_layout(
+        &self,
+        text: &[u16],
+        style: TextStyle,
+        fx: TextFx,
+        w: f32,
+        h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        // SAFETY: テキストレイアウトの生成と設定のみ
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(text, self.format(style), w.max(1.0), h.max(1.0))
+                .ok()?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            if fx.tabular
+                && let Some(t) = &self.tabular
+            {
+                let _ = layout.SetTypography(t, all);
+            }
+            if fx.tracking != 0.0
+                && let Ok(l1) = windows_core::Interface::cast::<IDWriteTextLayout1>(&layout)
+            {
+                let _ = l1.SetCharacterSpacing(0.0, fx.tracking, 0.0, all);
+            }
+            Some(layout)
+        }
+    }
+
+    /// [`TextFx`] を付けて描く。
+    pub fn text_fx(&self, s: &str, r: Rect, color: Color, style: TextStyle, fx: TextFx) {
+        let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
+            return;
+        };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        let Some(layout) = self.fx_layout(&text, style, fx, r.w, r.h) else {
+            return;
+        };
+        // SAFETY: 描画中のターゲットへの描画
+        unsafe {
+            t.DrawTextLayout(
+                windows_numerics::Vector2 { X: r.x, Y: r.y },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+
+    /// [`TextFx`] を付けた時の 1 行の幅 (DIP)。
+    pub fn measure_fx(&self, s: &str, style: TextStyle, fx: TextFx) -> f32 {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        let Some(layout) = self.fx_layout(&text, style, fx, 10_000.0, 1_000.0) else {
+            return 0.0;
+        };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: 計測のみ
+        if unsafe { layout.GetMetrics(&mut m) }.is_err() {
+            return 0.0;
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
+    /// 折れ線グラフ。`values` (0.0～1.0、古い順) を `r` の右端を最新として `capacity` 件分の幅に並べ、
+    /// 線の下を `fill` で塗る。
+    pub fn graph(
+        &self,
+        r: Rect,
+        values: &[f32],
+        capacity: usize,
+        line: Color,
+        fill: Color,
+        width: f32,
+    ) {
+        let Some(t) = &self.target else { return };
+        if values.len() < 2 || capacity < 2 {
+            return;
+        }
+        let step = r.w / (capacity - 1) as f32;
+        let n = values.len();
+        let points: Vec<windows_numerics::Vector2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| windows_numerics::Vector2 {
+                X: r.x + r.w - (n - 1 - i) as f32 * step,
+                Y: r.y + r.h - v.clamp(0.0, 1.0) * r.h,
+            })
+            .collect();
+        let bottom = r.y + r.h;
+        // SAFETY: パスの生成と描画中のターゲットへの描画
+        unsafe {
+            let build = |closed: bool| -> Option<ID2D1PathGeometry> {
+                let path = self.d2d.CreatePathGeometry().ok()?;
+                let sink = path.Open().ok()?;
+                if closed {
+                    sink.BeginFigure(
+                        windows_numerics::Vector2 {
+                            X: points[0].X,
+                            Y: bottom,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLines(&points);
+                    sink.AddLine(windows_numerics::Vector2 {
+                        X: points[n - 1].X,
+                        Y: bottom,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                } else {
+                    sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLines(&points[1..]);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.Close().ok()?;
+                Some(path)
+            };
+            if fill.3 > 0.0
+                && let (Some(area), Some(b)) = (build(true), self.brush(fill))
+            {
+                t.FillGeometry(&area, b, None);
+            }
+            if let (Some(path), Some(b)) = (build(false), self.brush(line)) {
+                t.DrawGeometry(&path, b, width, None);
+            }
         }
     }
 

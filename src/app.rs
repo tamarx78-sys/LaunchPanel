@@ -1,7 +1,8 @@
 //! メインウィンドウ。状態・レイアウト・描画・入力処理・アニメーション。
 //!
 //! 座標は特記しない限りクライアント領域の DIP。アイテムの位置は「コンテンツ座標」
-//! (アイテム領域の左上原点、スクロール前) で持ち、描画時にスクロール量を引く。
+//! (1 ページ目のアイテム領域の左上原点。複数ページの時はアイテムを横に長い 1 本の帯として並べる) で持ち、
+//! 描画時に表示中の横位置 (`view_x`) を引く。
 //! アニメーションは描画のたびに目標値へ指数的に近づけ、動いている間だけ次のフレームを要求する。
 
 use std::time::{Duration, Instant};
@@ -23,7 +24,9 @@ use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::config::{BUTTON_COLORS, Config, Item, MIN_INNER_SIZE, Rgb, Settings, Store};
+use crate::config::{
+    BUTTON_COLORS, ButtonShape, Config, Item, MIN_INNER_SIZE, Rgb, Settings, Store,
+};
 use crate::platform::icon::Pixels;
 use crate::platform::shell::{self, ShellEvent};
 use crate::platform::wide::to_wide;
@@ -38,6 +41,8 @@ pub const WM_APP_SHOW: u32 = WM_APP + 10;
 pub const WM_APP_SHELL: u32 = WM_APP + 11;
 pub const WM_APP_ICON: u32 = WM_APP + 12;
 pub const WM_APP_DESKTOP: u32 = WM_APP + 13;
+/// オーディオ出力の変更通知 (既定の出力先・接続状態)
+pub const WM_APP_AUDIO: u32 = WM_APP + 17;
 
 const TIMER_GRACE: usize = 1;
 const TIMER_FOOTER: usize = 2;
@@ -45,6 +50,13 @@ const TIMER_FOOTER: usize = 2;
 const TIMER_WATCH: usize = 3;
 /// 前面化に失敗した時のやり直し
 const TIMER_RETRY: usize = 4;
+/// ドラッグ中にアイテム領域の左右端で止まった時のページ送り
+const TIMER_DWELL: usize = 5;
+const DWELL_MS: u32 = 450;
+/// 情報エリアの更新 (表示中だけ、毎秒ちょうどに)
+const TIMER_CLOCK: usize = 6;
+/// 情報エリアを置いてもアイテム領域にこれだけ残らない高さでは、情報エリアを出さない
+const MIN_LAUNCHER_H: f32 = 56.0;
 const WATCH_INTERVAL_MS: u32 = 500;
 const RETRY_INTERVAL_MS: u32 = 120;
 const MAX_RETRIES: u32 = 3;
@@ -55,15 +67,27 @@ const PAD: f32 = 6.0;
 const BUTTON_H: f32 = 36.0;
 const ROW_H: f32 = BUTTON_H + 4.0;
 const ICON: f32 = 20.0;
+/// 正方形ボタンの周りの余白 (ボタンどうしの間隔はこの 2 倍)
+const TILE_PAD: f32 = 4.0;
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 28.0;
 const DRAG_THRESHOLD: f32 = 6.0;
-const AUTO_SCROLL_MARGIN: f32 = 24.0;
+/// ドラッグ中にページを送るアイテム領域の左右端の幅
+const DWELL_MARGIN: f32 = 24.0;
+/// ページ切替 (矢印・ページの点) の帯の高さ。複数ページの時だけアイテム領域の下に置く
+const PAGER_H: f32 = 24.0;
+/// スワイプでページを送る距離 (ウィンドウ幅に対する割合) と、素早く払った時の距離・時間
+const SWIPE_RATIO: f32 = 0.2;
+const FLICK_DISTANCE: f32 = 30.0;
+const FLICK_TIME: Duration = Duration::from_millis(300);
+/// ホイールでページを送った後、次の送りを受け付けるまでの間 (連続入力でページを飛ばさない)
+const WHEEL_COOLDOWN: Duration = Duration::from_millis(280);
 /// 復帰直後のフォーカス遷移を「フォーカス喪失」と誤判定しないための猶予
 const RESTORE_GRACE: Duration = Duration::from_millis(400);
 /// 位置とスクロールのアニメーションの時定数 (秒)。約 4 倍の時間でほぼ収束する
 const MOVE_TAU: f32 = 0.045;
-const SCROLL_TAU: f32 = 0.06;
+/// ページ切替のスライドの時定数 (約 180 ms で収束)
+const PAGE_TAU: f32 = 0.045;
 const FALLBACK_ICON_ID: u64 = 0;
 const FOOTER_HINT: &str = "ドラッグ＆ドロップで追加できます";
 
@@ -94,6 +118,26 @@ enum Hit {
     Gear,
     Pin,
     Item(u64),
+    /// 上部の情報エリア (左右のドラッグでページ切替)
+    Info,
+    /// 下部の出力先の切り替え (0 = A、1 = B)
+    Audio(usize),
+    /// 出力先が未設定の時の「設定する」
+    AudioSetup,
+    /// アイテム領域のアイテムがない所 (左右のドラッグでページ切替)
+    Background,
+    PagePrev,
+    PageNext,
+    PageDot(usize),
+}
+
+/// 背景を左右にドラッグしてページを切り替える操作。
+struct Swipe {
+    start_x: f32,
+    start_view: f32,
+    started: Instant,
+    /// しきい値を超えて動かした (超えなければ何もしない)
+    moved: bool,
 }
 
 struct Press {
@@ -108,6 +152,42 @@ struct Drag {
     order: Vec<u64>,
     pointer: (f32, f32),
     grab: (f32, f32),
+}
+
+/// 1 マスの寸法 (ボタンの形と列幅で決まる)。
+#[derive(Clone, Copy)]
+struct Cell {
+    /// マスの左上からボタンの左上まで
+    pad_x: f32,
+    pad_y: f32,
+    button_h: f32,
+    row_h: f32,
+}
+
+impl Cell {
+    /// 横長ボタン (従来の寸法)
+    const WIDE: Self = Self {
+        pad_x: PAD,
+        pad_y: 0.0,
+        button_h: BUTTON_H,
+        row_h: ROW_H,
+    };
+
+    /// 列幅 `column_w` に対するマスの寸法。正方形はボタンの高さを幅に揃える。
+    fn of(shape: ButtonShape, column_w: f32) -> Self {
+        match shape {
+            ButtonShape::Wide => Self::WIDE,
+            ButtonShape::Square => {
+                let side = (column_w - TILE_PAD * 2.0).max(1.0);
+                Self {
+                    pad_x: TILE_PAD,
+                    pad_y: TILE_PAD,
+                    button_h: side,
+                    row_h: side + TILE_PAD * 2.0,
+                }
+            }
+        }
+    }
 }
 
 struct ResizeOp {
@@ -133,9 +213,24 @@ pub struct App {
     width: f32,
     height: f32,
     slots: Vec<(u64, Rect)>,
-    content_height: f32,
-    scroll: f32,
-    scroll_target: f32,
+    cell: Cell,
+    /// 1 ページの件数・ページ数・表示中のページ
+    per_page: usize,
+    pages: usize,
+    page: usize,
+    /// 表示列数・1 列の幅・1 列の行数・帯全体の列数 (ページの位置を決める)
+    columns: usize,
+    column_w: f32,
+    rows: usize,
+    total_columns: usize,
+    /// 表示中の横位置 (コンテンツ座標) と目標 ([`App::page_x`])
+    view_x: f32,
+    view_target: f32,
+    swipe: Option<Swipe>,
+    wheel_acc: i32,
+    last_flip: Instant,
+    /// ドラッグ中に止まっている端 (-1 = 左、1 = 右、0 = なし)
+    dwell: i32,
     animate_moves: bool,
     last_frame: Instant,
 
@@ -161,18 +256,36 @@ pub struct App {
     topmost: bool,
     exiting: bool,
     footer: Option<String>,
+    /// アイコンを取得している画素サイズ (ボタンの形と DPI で決まる)
+    icon_px: i32,
+    /// 起動時に要求したアイコンのうち、まだ届いていない件数 (揃ったら所要時間をログへ書いて None)
+    startup_icons: Option<usize>,
+    /// 情報エリアの収集 (表示しない設定なら None) と、描画に使う最新の写し
+    monitor: Option<crate::monitor::Monitor>,
+    stats: crate::monitor::Stats,
+    dash: layout::Dash,
+    /// 情報エリアの高さ (出さない時は 0)
+    info_h: f32,
+    /// オーディオ出力の切り替え (表示しない設定なら None) と、表示用の状態
+    audio: Option<crate::platform::audio::Audio>,
+    audio_current: Option<String>,
+    audio_available: [bool; 2],
+    audio_names: [String; 2],
 }
 
 impl App {
     pub fn new(hwnd: HWND, store: Store, config: Config) -> windows::core::Result<Box<Self>> {
         let gfx = Gfx::new()?;
-        // SAFETY: 有効なウィンドウ
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let icon_px = ((ICON * dpi as f32 / 96.0).ceil() as i32).max(32);
-        let icons = IconLoader::new(hwnd, WM_APP_ICON, icon_px);
+        let icon_px = icon_px_for(hwnd, config.settings.window.button_shape);
+        let icons = IconLoader::new(hwnd, WM_APP_ICON);
+        // 情報エリアの履歴は表示前から集め始める
+        let d = &config.settings.dashboard;
+        let monitor = d
+            .enabled
+            .then(|| crate::monitor::Monitor::start(d.drives.clone()));
         // 取得失敗時のアイコンは LaunchPanel 自身のアイコン
         if let Ok(exe) = std::env::current_exe() {
-            icons.request(FALLBACK_ICON_ID, &exe.to_string_lossy());
+            icons.request(FALLBACK_ICON_ID, &exe.to_string_lossy(), icon_px);
         }
         let mut app = Box::new(Self {
             hwnd,
@@ -189,9 +302,20 @@ impl App {
             width: 0.0,
             height: 0.0,
             slots: Vec::new(),
-            content_height: 0.0,
-            scroll: 0.0,
-            scroll_target: 0.0,
+            cell: Cell::WIDE,
+            per_page: 1,
+            pages: 1,
+            page: 0,
+            columns: 1,
+            column_w: 0.0,
+            rows: 1,
+            total_columns: 0,
+            view_x: 0.0,
+            view_target: 0.0,
+            swipe: None,
+            wheel_acc: 0,
+            last_flip: Instant::now(),
+            dwell: 0,
             animate_moves: false,
             last_frame: Instant::now(),
             hover: Hit::None,
@@ -210,6 +334,17 @@ impl App {
             topmost: false,
             exiting: false,
             footer: None,
+            icon_px,
+            // 全アイテム + 取得失敗時のアイコン
+            startup_icons: Some(config.items.len() + 1),
+            monitor,
+            stats: Default::default(),
+            dash: layout::dashboard(0.0, 0),
+            info_h: 0.0,
+            audio: None,
+            audio_current: None,
+            audio_available: [false; 2],
+            audio_names: Default::default(),
         });
         for item in config.items {
             app.push_entry(item);
@@ -220,7 +355,7 @@ impl App {
     fn push_entry(&mut self, item: Item) {
         let id = self.next_id;
         self.next_id += 1;
-        self.icons.request(id, &item.path);
+        self.icons.request(id, &item.path, self.icon_px);
         self.entries.push(Entry {
             id,
             item,
@@ -252,9 +387,21 @@ impl App {
                 size_of_val(&corner) as u32,
             );
             windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+            // タッチの操作を OS のジェスチャー (パン等) にせず、マウスの操作として受け取る
+            // (指でのアイテム移動とページのスワイプを、マウスと同じ処理で扱うため)
+            use windows::Win32::UI::Input::Touch::{
+                GESTURECONFIG, GESTURECONFIG_ID, SetGestureConfig,
+            };
+            let block_all = GESTURECONFIG {
+                dwID: GESTURECONFIG_ID(0),
+                dwWant: 0,
+                dwBlock: 1, // GC_ALLGESTURES
+            };
+            let _ = SetGestureConfig(hwnd, 0, &[block_all], size_of::<GESTURECONFIG>() as u32);
         }
         self.place_initially();
         self.apply_shadow();
+        self.apply_audio();
         self.apply_look();
 
         let h = &self.settings.hotkey;
@@ -270,6 +417,13 @@ impl App {
             crate::log::write("デスクトップのダブルクリック監視を開始できませんでした。");
         }
         self.show("起動");
+        if let Some(ms) = crate::log::since_process_start_ms() {
+            crate::log::write(&format!(
+                "起動時間: プロセス開始から表示まで {ms} ms ({} 件、アイコン {} px)",
+                self.entries.len(),
+                self.icon_px
+            ));
+        }
     }
 
     /// 保存済みの内側サイズで、プライマリモニターの作業領域中央に置く。
@@ -292,6 +446,12 @@ impl App {
     /// 従来の位置で復帰し、前面化して入力フォーカスを得る。`reason` は診断ログ用の呼び出し元。
     pub fn show(&mut self, reason: &str) {
         self.ensure_on_screen();
+        if !self.settings.window.remember_page {
+            // 呼び出し時は 1 ページ目から (スライドさせずに切り替える)
+            self.page = 0;
+            self.view_target = 0.0;
+            self.view_x = 0.0;
+        }
         self.shown_at = Instant::now();
         self.reclaim_focus = false;
         self.activated = false;
@@ -317,6 +477,7 @@ impl App {
             self.foreground_failed(before);
         }
         self.set_timer(TIMER_WATCH, WATCH_INTERVAL_MS);
+        self.tick_dashboard();
         self.invalidate();
     }
 
@@ -443,6 +604,8 @@ impl App {
         self.set_topmost(false);
         self.kill_timer(TIMER_WATCH);
         self.kill_timer(TIMER_RETRY);
+        // 非表示の間は描かない (収集は別のスレッドで続く)
+        self.kill_timer(TIMER_CLOCK);
         // SAFETY: 自分のウィンドウの非表示
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -536,19 +699,79 @@ impl App {
         }
     }
 
+    /// アイテム領域の上端 (上部の帯と情報エリアの下)。
+    fn items_top(&self) -> f32 {
+        TOP_BAR + self.info_h
+    }
+
+    /// 上部の帯・情報エリア・下部の帯を除いた高さ (ページ切替の帯を含む)。
+    fn body_height(&self) -> f32 {
+        (self.height - self.items_top() - FOOTER).max(0.0)
+    }
+
+    fn info_rect(&self) -> Rect {
+        Rect::new(0.0, TOP_BAR, self.width, self.info_h)
+    }
+
+    /// 情報エリアの配置と高さを、幅・項目数から決める。高さが足りなければ出さない。
+    fn update_dash(&mut self) {
+        if self.monitor.is_none() {
+            self.info_h = 0.0;
+            return;
+        }
+        self.dash = layout::dashboard(self.width, self.stats.drive_slots);
+        let room = self.height - TOP_BAR - FOOTER;
+        self.info_h = if room - self.dash.height >= MIN_LAUNCHER_H {
+            self.dash.height
+        } else {
+            0.0
+        };
+    }
+
+    /// 情報エリアの値を取り直して描き、次の秒の変わり目に再び呼ばれるようにする。
+    /// 項目数 (ドライブの増減・GPU の有無) が変われば並べ直す。
+    fn tick_dashboard(&mut self) {
+        let Some(monitor) = &self.monitor else {
+            self.kill_timer(TIMER_CLOCK);
+            return;
+        };
+        let stats = monitor.snapshot();
+        let shape_changed = stats.drive_slots != self.stats.drive_slots
+            || stats.gpu.is_some() != self.stats.gpu.is_some();
+        self.stats = stats;
+        if shape_changed {
+            self.relayout(self.drag.is_some());
+        }
+        // SAFETY: 出力専用の呼び出し
+        let ms = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMilliseconds;
+        self.set_timer(TIMER_CLOCK, 1000 - ms.min(999) as u32 + 15);
+        self.invalidate();
+    }
+
+    /// アイテムを並べる領域。複数ページの時は下端からページ切替の帯を除く。
     fn item_area(&self) -> Rect {
+        let pager = if self.pages > 1 { PAGER_H } else { 0.0 };
         Rect::new(
             0.0,
-            TOP_BAR,
+            self.items_top(),
             self.width,
-            (self.height - TOP_BAR - FOOTER).max(0.0),
+            (self.body_height() - pager).max(0.0),
+        )
+    }
+
+    fn pager_rect(&self) -> Rect {
+        Rect::new(
+            0.0,
+            self.items_top() + self.body_height() - PAGER_H,
+            self.width,
+            PAGER_H,
         )
     }
 
     fn column_count(&self) -> usize {
         layout::column_count(
             self.width as f64,
-            self.settings.window.width,
+            self.settings.window.column_width(),
             self.entries.len(),
         )
     }
@@ -559,41 +782,222 @@ impl App {
         if self.width <= 0.0 {
             return;
         }
+        self.update_dash();
         let order: Vec<u64> = match &self.drag {
             Some(d) => d.order.clone(),
             None => self.entries.iter().map(|e| e.id).collect(),
         };
         let columns = self.column_count();
         let column_w = self.width / columns as f32;
-        let cells = layout::cells(order.len(), columns);
+        let cell = Cell::of(self.settings.window.button_shape, column_w);
+        self.cell = cell;
+        let body = self.body_height();
+        let (per_page, pages) = layout::paginate(
+            order.len(),
+            columns,
+            body,
+            body - PAGER_H,
+            cell.row_h,
+            cell.pad_y + cell.button_h,
+        );
+        let rows = (per_page / columns).max(1);
+        // 並びが変わったら (リサイズなど)、表示中の左端にあったアイテムが見えるページへ
+        let anchor = self.first_visible_index();
+        let regrid = (per_page, columns) != (self.per_page, self.columns);
+        self.per_page = per_page;
+        self.pages = pages;
+        self.columns = columns;
+        self.column_w = column_w;
+        self.rows = rows;
+        self.total_columns = layout::total_columns(order.len(), rows);
+        self.page = if regrid {
+            layout::page_of_column(anchor / rows, columns, pages)
+        } else {
+            self.page.min(pages - 1)
+        };
+        let cells = layout::strip_cells(order.len(), columns, rows, pages > 1);
         self.slots.clear();
-        let mut rows = 0;
         for (&id, &(c, r)) in order.iter().zip(&cells) {
-            let target = (c as f32 * column_w + PAD, r as f32 * ROW_H);
+            let (x, y) = (c as f32 * column_w, r as f32 * cell.row_h);
+            let target = (x + cell.pad_x, y + cell.pad_y);
             if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                 e.target = target;
-                e.width = (column_w - PAD * 2.0).max(0.0);
+                e.width = (column_w - cell.pad_x * 2.0).max(0.0);
                 if !animate {
                     e.pos = target;
                 }
             }
-            self.slots.push((
-                id,
-                Rect::new(c as f32 * column_w, r as f32 * ROW_H, column_w, ROW_H),
-            ));
-            rows = rows.max(r + 1);
+            self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
         }
-        self.content_height = rows as f32 * ROW_H;
-        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll());
+        if self.swipe.as_ref().is_none_or(|s| !s.moved) {
+            self.view_target = self.page_x(self.page);
+        }
         if !animate {
-            self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+            self.view_x = self.view_target;
         }
         self.animate_moves = animate;
         self.invalidate();
     }
 
-    fn max_scroll(&self) -> f32 {
-        (self.content_height - self.item_area().h).max(0.0)
+    // ───────────── オーディオ出力 ─────────────
+
+    /// 設定に合わせて出力先の監視を始める・止める。
+    fn apply_audio(&mut self) {
+        let enabled = self.settings.audio.enabled;
+        if enabled && self.audio.is_none() {
+            self.audio = crate::platform::audio::Audio::new(self.hwnd, WM_APP_AUDIO);
+            if self.audio.is_none() {
+                crate::log::write("オーディオ出力の一覧を取得できません");
+            }
+        } else if !enabled {
+            self.audio = None;
+        }
+        self.refresh_audio();
+    }
+
+    /// いまの既定の出力先と、各切り替え先の接続状態・表示名を読み直す
+    /// (Windows 側での変更・切り替えの失敗のどちらでも、表示を実際の状態に合わせる)。
+    fn refresh_audio(&mut self) {
+        let Some(audio) = &self.audio else {
+            self.audio_current = None;
+            return;
+        };
+        self.audio_current = audio.default_output();
+        for (i, d) in self.settings.audio.devices.iter().enumerate() {
+            self.audio_available[i] = audio.is_available(&d.id);
+            self.audio_names[i] = if !d.name.is_empty() {
+                d.name.clone()
+            } else {
+                audio
+                    .name_of(&d.id)
+                    .map(|n| crate::platform::audio::short_name(&n))
+                    .unwrap_or_else(|| ["出力 A", "出力 B"][i].to_owned())
+            };
+        }
+        self.invalidate();
+    }
+
+    /// 出力先が設定されているか (どちらか一方でも)。
+    fn audio_configured(&self) -> bool {
+        self.settings.audio.devices.iter().any(|d| !d.id.is_empty())
+    }
+
+    /// 下部の出力先の切り替えの配置 (「OUTPUT」の位置と、各ボタン)。表示しない時は None。
+    /// 未設定の時はボタンを 1 つ (設定を開く) だけ返す。
+    fn audio_parts(&self) -> Option<(Rect, Vec<(Hit, Rect)>)> {
+        self.audio.as_ref()?;
+        let gfx = &self.gfx;
+        let (h, y) = (24.0, self.height - 8.0 - 24.0);
+        let label_w = 62.0;
+        let names: Vec<(Hit, String)> = if self.audio_configured() {
+            (0..2)
+                .filter(|&i| !self.settings.audio.devices[i].id.is_empty())
+                .map(|i| (Hit::Audio(i), self.audio_names[i].clone()))
+                .collect()
+        } else {
+            vec![(Hit::AudioSetup, "出力デバイスを設定...".to_owned())]
+        };
+        let gap = 6.0;
+        let room = (self.width - 16.0 - label_w - gap * names.len() as f32).max(0.0);
+        let widths: Vec<f32> = names
+            .iter()
+            .map(|(_, n)| (gfx.measure_small(n) + 34.0).min(room / names.len() as f32))
+            .collect();
+        let total = label_w + widths.iter().map(|w| w + gap).sum::<f32>() - gap;
+        let mut x = ((self.width - total) / 2.0).max(8.0);
+        let label = Rect::new(x, y, label_w - 8.0, h);
+        x += label_w;
+        let buttons = names
+            .iter()
+            .zip(&widths)
+            .map(|((hit, _), &w)| {
+                let r = Rect::new(x, y, w, h);
+                x += w + gap;
+                (*hit, r)
+            })
+            .collect();
+        Some((label, buttons))
+    }
+
+    /// 出力先のボタンを押した。選ばれていない側なら切り替え、選ばれている側ならもう一方へ切り替える
+    /// (どちらを押しても 1 回で切り替わる)。
+    fn switch_audio(&mut self, i: usize) {
+        let Some(audio) = &self.audio else { return };
+        let devices = &self.settings.audio.devices;
+        let current = self.audio_current.as_deref();
+        let other = 1 - i;
+        let target = if current == Some(devices[i].id.as_str()) && !devices[other].id.is_empty() {
+            other
+        } else {
+            i
+        };
+        let (id, name) = (devices[target].id.clone(), self.audio_names[target].clone());
+        if current == Some(id.as_str()) {
+            return;
+        }
+        if !audio.is_available(&id) {
+            self.refresh_audio();
+            self.show_footer(&format!("{name} は接続されていません"));
+            return;
+        }
+        let ok = audio.set_default(&id);
+        self.refresh_audio();
+        if !ok {
+            self.show_footer("出力先を切り替えられませんでした (LaunchPanel.log を参照)");
+        }
+    }
+
+    // ───────────── ページ ─────────────
+
+    /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
+    fn go_page(&mut self, page: isize) {
+        if (self.view_target - self.view_x).abs() <= 0.3 && !self.animate_moves {
+            // 止まっていた所から動き始める。前回の描画からの経過時間で 1 フレーム目が
+            // 大きく跳ばないよう、時刻を取り直す
+            self.last_frame = Instant::now();
+        }
+        self.page = page.clamp(0, self.pages as isize - 1) as usize;
+        self.view_target = self.page_x(self.page);
+        self.invalidate();
+    }
+
+    /// `page` を表示する時の横位置 (コンテンツ座標)。最後のページは残りの列の分だけ進む。
+    fn page_x(&self, page: usize) -> f32 {
+        layout::page_offset(page, self.columns, self.total_columns) as f32 * self.column_w
+    }
+
+    /// 表示中のページの左上にあるアイテムの配列上の位置。
+    fn first_visible_index(&self) -> usize {
+        if self.pages <= 1 {
+            return 0;
+        }
+        layout::page_offset(self.page, self.columns, self.total_columns) * self.rows
+    }
+
+    /// `index` 番目のアイテムがあるページへ切り替える。
+    fn go_page_of(&mut self, index: usize) {
+        if self.pages > 1 {
+            let column = index / self.rows.max(1);
+            self.go_page(layout::page_of_column(column, self.columns, self.pages) as isize);
+        }
+    }
+
+    /// ページ切替の帯の部品 (前へ・次へ・各ページの点)。点が収まらない時は点を省き、番号を描く。
+    fn pager_parts(&self) -> (Rect, Rect, Option<Vec<Rect>>) {
+        let bar = self.pager_rect();
+        let (arrow_w, dot_w) = (30.0, 14.0);
+        let dots_w = self.pages as f32 * dot_w;
+        let fits = dots_w + (arrow_w + 8.0) * 2.0 <= bar.w - 16.0;
+        let middle_w = if fits { dots_w } else { 64.0 };
+        let left = (bar.w - middle_w) / 2.0;
+        let prev = Rect::new(left - 8.0 - arrow_w, bar.y + 2.0, arrow_w, bar.h - 4.0);
+        let next = Rect::new(left + middle_w + 8.0, bar.y + 2.0, arrow_w, bar.h - 4.0);
+        let dots = fits.then(|| {
+            (0..self.pages)
+                .map(|i| Rect::new(left + i as f32 * dot_w, bar.y, dot_w, bar.h))
+                .collect()
+        });
+        (prev, next, dots)
     }
 
     // ───────────── ヒットテスト ─────────────
@@ -640,13 +1044,37 @@ impl App {
             }
             return Hit::Caption;
         }
+        if y >= self.height - FOOTER
+            && let Some((_, buttons)) = self.audio_parts()
+            && self.footer.is_none()
+            && let Some((hit, _)) = buttons.iter().find(|(_, r)| r.contains(x, y))
+        {
+            return *hit;
+        }
+        if self.info_h > 0.0 && self.info_rect().contains(x, y) {
+            return Hit::Info;
+        }
+        if self.pages > 1 && self.pager_rect().contains(x, y) {
+            let (prev, next, dots) = self.pager_parts();
+            if prev.contains(x, y) {
+                return Hit::PagePrev;
+            }
+            if next.contains(x, y) {
+                return Hit::PageNext;
+            }
+            if let Some(i) = dots.and_then(|d| d.iter().position(|r| r.contains(x, y))) {
+                return Hit::PageDot(i);
+            }
+            return Hit::Background;
+        }
         if self.item_area().contains(x, y) {
-            let (cx, cy) = (x, y - TOP_BAR + self.scroll);
+            let (cx, cy) = (x + self.view_x, y - self.items_top());
             for e in &self.entries {
-                if Rect::new(e.target.0, e.target.1, e.width, BUTTON_H).contains(cx, cy) {
+                if Rect::new(e.target.0, e.target.1, e.width, self.cell.button_h).contains(cx, cy) {
                     return Hit::Item(e.id);
                 }
             }
+            return Hit::Background;
         }
         Hit::None
     }
@@ -660,6 +1088,10 @@ impl App {
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.resize.is_some() {
             self.update_resize();
+            return;
+        }
+        if self.swipe.is_some() {
+            self.update_swipe(x);
             return;
         }
         if let Some(p) = &self.press
@@ -683,7 +1115,14 @@ impl App {
             self.tracking_leave = window::track_leave(self.hwnd);
         }
         let hit = match self.hit(x, y) {
-            h @ (Hit::Item(_) | Hit::Gear | Hit::Pin) => h,
+            h @ (Hit::Item(_)
+            | Hit::Gear
+            | Hit::Pin
+            | Hit::PagePrev
+            | Hit::PageNext
+            | Hit::PageDot(_)
+            | Hit::Audio(_)
+            | Hit::AudioSetup) => h,
             _ => Hit::None,
         };
         if hit != self.hover {
@@ -720,11 +1159,24 @@ impl App {
             }
             Hit::Item(id) => {
                 let Some(e) = self.entry(id) else { return };
-                let grab = (x - e.pos.0, y - (TOP_BAR + e.pos.1 - self.scroll));
+                let grab = (
+                    x - (e.pos.0 - self.view_x),
+                    y - (self.items_top() + e.pos.1),
+                );
                 self.press = Some(Press {
                     id,
                     start: (x, y),
                     grab,
+                });
+                // SAFETY: マウスキャプチャ
+                unsafe { SetCapture(self.hwnd) };
+            }
+            Hit::Background | Hit::Info if self.pages > 1 => {
+                self.swipe = Some(Swipe {
+                    start_x: x,
+                    start_view: self.view_x,
+                    started: Instant::now(),
+                    moved: false,
                 });
                 // SAFETY: マウスキャプチャ
                 unsafe { SetCapture(self.hwnd) };
@@ -744,6 +1196,14 @@ impl App {
         }
         if self.drag.is_some() {
             self.finish_drag();
+            // SAFETY: キャプチャ解放
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            return;
+        }
+        if self.swipe.is_some() {
+            self.finish_swipe(x);
             // SAFETY: キャプチャ解放
             unsafe {
                 let _ = ReleaseCapture();
@@ -771,7 +1231,11 @@ impl App {
                 self.pinned = !self.pinned;
                 self.invalidate();
             }
-            Hit::Gear => self.open_settings(),
+            Hit::Gear | Hit::AudioSetup => self.open_settings(),
+            Hit::Audio(i) => self.switch_audio(i),
+            Hit::PagePrev => self.go_page(self.page as isize - 1),
+            Hit::PageNext => self.go_page(self.page as isize + 1),
+            Hit::PageDot(i) => self.go_page(i as isize),
             _ => {}
         }
     }
@@ -784,13 +1248,67 @@ impl App {
         if self.drag.is_some() {
             self.finish_drag();
         }
+        if self.swipe.take().is_some() {
+            self.go_page(self.page as isize);
+        }
         self.press = None;
     }
 
-    fn on_wheel(&mut self, delta: i16) {
-        self.scroll_target =
-            (self.scroll_target - delta as f32 / 120.0 * ROW_H * 1.5).clamp(0.0, self.max_scroll());
+    /// ホイール 1 ノッチで 1 ページ送る。`forward` が正なら次のページ (下・右回し)。
+    /// 細かい量で届く入力 (タッチパッド) は 1 ノッチ分たまってから送り、送った直後の入力は捨てる。
+    fn on_wheel(&mut self, forward: i32) {
+        if self.pages <= 1 || self.drag.is_some() || self.swipe.is_some() {
+            return;
+        }
+        if self.last_flip.elapsed() < WHEEL_COOLDOWN {
+            self.wheel_acc = 0;
+            return;
+        }
+        self.wheel_acc += forward;
+        if self.wheel_acc.abs() >= 120 {
+            let step = self.wheel_acc.signum() as isize;
+            self.wheel_acc = 0;
+            self.last_flip = Instant::now();
+            self.go_page(self.page as isize + step);
+        }
+    }
+
+    // ───────────── スワイプ ─────────────
+
+    fn update_swipe(&mut self, x: f32) {
+        let max = self.page_x(self.pages - 1);
+        let Some(s) = &mut self.swipe else { return };
+        let dx = x - s.start_x;
+        if !s.moved && dx.abs() < DRAG_THRESHOLD {
+            return;
+        }
+        s.moved = true;
+        let mut v = s.start_view - dx;
+        // 最初と最後のページの外は抵抗を付けて少しだけ動かす
+        if v < 0.0 {
+            v *= 0.3;
+        } else if v > max {
+            v = max + (v - max) * 0.3;
+        }
+        self.view_x = v;
+        self.view_target = v;
         self.invalidate();
+    }
+
+    /// 指を離した時、十分動かしたか素早く払っていれば隣のページへ、そうでなければ元のページへ戻す。
+    fn finish_swipe(&mut self, x: f32) {
+        let Some(s) = self.swipe.take() else { return };
+        if !s.moved {
+            return;
+        }
+        let dx = x - s.start_x;
+        let flick = s.started.elapsed() < FLICK_TIME && dx.abs() >= FLICK_DISTANCE;
+        let step = if flick || dx.abs() >= self.width * SWIPE_RATIO {
+            -dx.signum() as isize
+        } else {
+            0
+        };
+        self.go_page(self.page as isize + step);
     }
 
     fn on_right_up(&mut self, x: f32, y: f32) {
@@ -925,25 +1443,42 @@ impl App {
         }
         self.save();
         self.relayout(false);
+        // 追加したアイテムが見えるページへ
+        self.go_page_of(before);
     }
 
     // ───────────── ドラッグ並び替え ─────────────
 
     fn update_drag(&mut self, x: f32, y: f32) {
         let area = self.item_area();
-        let max = self.max_scroll();
         let Some(drag) = &mut self.drag else { return };
         drag.pointer = (x, y);
 
-        // アイテム領域の上下端に近ければ自動スクロール
-        if y < area.y + AUTO_SCROLL_MARGIN {
-            self.scroll_target = (self.scroll_target - 8.0).max(0.0);
-        } else if y > area.y + area.h - AUTO_SCROLL_MARGIN {
-            self.scroll_target = (self.scroll_target + 8.0).min(max);
+        // アイテム領域の左右端でしばらく止まると隣のページへ送る
+        let edge = if self.pages <= 1 || y < area.y || y >= area.y + area.h {
+            0
+        } else if x < area.x + DWELL_MARGIN {
+            -1
+        } else if x >= area.x + area.w - DWELL_MARGIN {
+            1
+        } else {
+            0
+        };
+        if edge != self.dwell {
+            self.dwell = edge;
+            if edge == 0 {
+                self.kill_timer(TIMER_DWELL);
+            } else {
+                self.set_timer(TIMER_DWELL, DWELL_MS);
+            }
         }
 
-        // 対象ボタンの上半分なら前、下半分なら後へ挿入
-        let (cx, cy) = (x, y - TOP_BAR + self.scroll);
+        // 対象ボタンの上半分なら前、下半分なら後へ挿入 (スライド中も行き先のページで判定する)
+        if !area.contains(x, y) {
+            self.invalidate();
+            return;
+        }
+        let (cx, cy) = (x + self.view_target, y - self.items_top());
         if let Some(&(target, slot)) = self.slots.iter().find(|(_, r)| r.contains(cx, cy)) {
             let drag = self.drag.as_mut().unwrap();
             if target != drag.id {
@@ -958,15 +1493,32 @@ impl App {
         self.invalidate();
     }
 
+    /// ドラッグ中に左右端で止まっていたら隣のページへ送り、止まり続ける間は繰り返す。
+    fn on_dwell(&mut self) {
+        let Some(pointer) = self.drag.as_ref().map(|d| d.pointer) else {
+            self.dwell = 0;
+            return;
+        };
+        let target = self.page as isize + self.dwell as isize;
+        if self.dwell == 0 || target < 0 || target >= self.pages as isize {
+            return;
+        }
+        self.go_page(target);
+        self.set_timer(TIMER_DWELL, DWELL_MS);
+        self.update_drag(pointer.0, pointer.1);
+    }
+
     /// 左ボタンを離した時点の順序を確定して保存する。掴んでいたボタンは
     /// 追従表示の位置から新しい場所へ滑らかに収まる。
     fn finish_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
         self.press = None;
+        self.dwell = 0;
+        self.kill_timer(TIMER_DWELL);
         let changed = drag.order != self.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         let floating = (
-            drag.pointer.0 - drag.grab.0,
-            drag.pointer.1 - drag.grab.1 - TOP_BAR + self.scroll,
+            drag.pointer.0 - drag.grab.0 + self.view_x,
+            drag.pointer.1 - drag.grab.1 - self.items_top(),
         );
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == drag.id) {
             e.pos = floating;
@@ -1024,7 +1576,7 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let column = self.settings.window.width;
+        let column = self.settings.window.column_width();
         let columns = layout::column_count(w as f64 / scale, column, self.entries.len());
         let target_dip = layout::snapped_width(columns, column);
         let target_px = (target_dip * scale).round() as i32;
@@ -1081,7 +1633,7 @@ impl App {
             e.icon = None;
             e.icon_failed = false;
             e.bitmap = None;
-            self.icons.request(e.id, &e.item.path);
+            self.icons.request(e.id, &e.item.path, self.icon_px);
         }
         self.save();
         self.invalidate();
@@ -1120,14 +1672,29 @@ impl App {
     fn apply_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new);
         let scale = self.scale() as f64;
-        if old.window.width != self.settings.window.width {
-            // 現在の列数を維持したまま、新しい列幅に合わせてウィンドウ幅を変える
-            let width = layout::width_for_column_width_change(
-                self.width as f64,
-                old.window.width,
-                self.settings.window.width,
-                self.entries.len(),
-            );
+        let (old_column, new_column) = (
+            old.window.column_width(),
+            self.settings.window.column_width(),
+        );
+        let shape_changed = old.window.button_shape != self.settings.window.button_shape;
+        if shape_changed || old_column != new_column {
+            let width = if shape_changed {
+                // ボタンの形を変えた時は、ウィンドウ幅をなるべく保って新しい列幅でスナップする
+                // (横長と正方形では列幅が大きく違うので、列数を保つとウィンドウが大きく伸縮する)
+                let n = self.entries.len();
+                layout::snapped_width(
+                    layout::column_count(self.width as f64, new_column, n),
+                    new_column,
+                )
+            } else {
+                // 現在の列数を維持したまま、新しい列幅に合わせてウィンドウ幅を変える
+                layout::width_for_column_width_change(
+                    self.width as f64,
+                    old_column,
+                    new_column,
+                    self.entries.len(),
+                )
+            };
             self.settings.window.inner_width = Some(width);
             self.settings
                 .window
@@ -1152,6 +1719,26 @@ impl App {
         self.preview_look = None;
         self.apply_look();
         self.apply_shadow();
+        if shape_changed {
+            self.reload_icons();
+        }
+        if old.dashboard != self.settings.dashboard {
+            let d = &self.settings.dashboard;
+            match (&self.monitor, d.enabled) {
+                (None, true) => {
+                    self.monitor = Some(crate::monitor::Monitor::start(d.drives.clone()))
+                }
+                (Some(_), false) => {
+                    self.monitor = None;
+                    self.stats = Default::default();
+                }
+                (Some(m), true) => m.set_drives(d.drives.clone()),
+                (None, false) => {}
+            }
+        }
+        if old.audio != self.settings.audio {
+            self.apply_audio();
+        }
         if old.desktop_double_click != self.settings.desktop_double_click {
             if self.settings.desktop_double_click {
                 if !desktop::start(on_desktop_double_click) {
@@ -1163,6 +1750,8 @@ impl App {
         }
         self.save();
         self.relayout(false);
+        // 情報エリアを出した・消した時は、すぐに描き直して毎秒の更新を始める・止める
+        self.tick_dashboard();
         if old.hotkey != self.settings.hotkey {
             self.show_footer("ホットキーの変更は次回起動時に有効になります");
         }
@@ -1186,8 +1775,35 @@ impl App {
         self.invalidate();
     }
 
+    /// ボタンの形に合う大きさでアイコンを取り直す。届くまでは今のアイコンを拡大縮小して使う。
+    fn reload_icons(&mut self) {
+        let px = icon_px_for(self.hwnd, self.settings.window.button_shape);
+        if px == self.icon_px {
+            return;
+        }
+        self.icon_px = px;
+        if let Ok(exe) = std::env::current_exe() {
+            self.icons
+                .request(FALLBACK_ICON_ID, &exe.to_string_lossy(), px);
+        }
+        for e in &self.entries {
+            self.icons.request(e.id, &e.item.path, px);
+        }
+    }
+
     fn on_icons(&mut self) {
         for (id, pixels) in self.icons.drain() {
+            if let Some(n) = &mut self.startup_icons {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.startup_icons = None;
+                    if let Some(ms) = crate::log::since_process_start_ms() {
+                        crate::log::write(&format!(
+                            "起動時間: プロセス開始からアイコンが揃うまで {ms} ms"
+                        ));
+                    }
+                }
+            }
             if id == FALLBACK_ICON_ID {
                 self.fallback = pixels;
                 self.fallback_bitmap = None;
@@ -1224,12 +1840,12 @@ impl App {
                 self.animate_moves = false;
             }
         }
-        let ds = self.scroll_target - self.scroll;
-        if ds.abs() > 0.2 {
-            self.scroll += ds * (1.0 - (-dt / SCROLL_TAU).exp());
+        let dv = self.view_target - self.view_x;
+        if dv.abs() > 0.3 {
+            self.view_x += dv * (1.0 - (-dt / PAGE_TAU).exp());
             moving = true;
         } else {
-            self.scroll = self.scroll_target;
+            self.view_x = self.view_target;
         }
         moving || self.drag.is_some()
     }
@@ -1284,38 +1900,90 @@ impl App {
             }
         }
 
+        // 情報エリア
+        if self.info_h > 0.0 {
+            // SAFETY: 出力専用の呼び出し
+            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            crate::dashboard::draw(gfx, self.info_rect(), &self.dash, &self.stats, &now);
+        }
+
         // アイテム
         let area = self.item_area();
         gfx.push_clip(area);
         let dragging = self.drag.as_ref().map(|d| d.id);
         for e in &self.entries {
-            let r = Rect::new(e.pos.0, area.y + e.pos.1 - self.scroll, e.width, BUTTON_H);
-            if r.y + r.h < area.y || r.y > area.y + area.h {
+            let r = Rect::new(
+                e.pos.0 - self.view_x,
+                area.y + e.pos.1,
+                e.width,
+                self.cell.button_h,
+            );
+            if r.x + r.w < area.x || r.x > area.x + area.w {
                 continue;
             }
             let faded = dragging == Some(e.id);
             let hovered = self.hover == Hit::Item(e.id) && !faded;
             self.draw_button(e, r, hovered, if faded { 0.35 } else { 1.0 });
         }
-        if self.content_height > area.h {
-            // スクロール位置の目安
-            let ratio = area.h / self.content_height;
-            let bar_h = (area.h * ratio).max(24.0);
-            let bar_y = area.y + (area.h - bar_h) * (self.scroll / self.max_scroll().max(1.0));
-            gfx.fill_round(
-                Rect::new(self.width - 5.0, bar_y, 3.0, bar_h),
-                crate::ui::rad(1.5),
-                skin.scrollbar,
+        gfx.pop_clip();
+        if self.pages > 1 {
+            self.draw_pager();
+        }
+
+        // 下部: 一時的なお知らせ、出力先の切り替え、または (切り替えを使わない時は従来どおり) 案内
+        let selector = self.audio_parts();
+        let message = match (&self.footer, &selector) {
+            (Some(m), _) => Some(m.as_str()),
+            (None, None) => Some(FOOTER_HINT),
+            (None, Some(_)) => None,
+        };
+        if let Some(text) = message {
+            let fw = (gfx.measure_small(text) + 16.0).min(self.width - 16.0);
+            let fr = Rect::new((self.width - fw) / 2.0, self.height - 8.0 - 24.0, fw, 24.0);
+            crate::ui::pill(gfx, fr, false);
+            gfx.text(text, fr.inset(6.0, 0.0), overlay_text, TextStyle::Small);
+        } else if let Some((label, buttons)) = &selector {
+            let ids = &self.settings.audio.devices;
+            let parts: Vec<crate::dashboard::OutputButton> = buttons
+                .iter()
+                .map(|(hit, r)| {
+                    let (name, current, available) = match *hit {
+                        Hit::Audio(i) => (
+                            self.audio_names[i].as_str(),
+                            self.audio_current.as_deref() == Some(ids[i].id.as_str()),
+                            self.audio_available[i],
+                        ),
+                        _ => ("出力デバイスを設定...", false, true),
+                    };
+                    crate::dashboard::OutputButton {
+                        rect: *r,
+                        name,
+                        current,
+                        available,
+                        hovered: self.hover == *hit,
+                    }
+                })
+                .collect();
+            crate::dashboard::output_selector(gfx, *label, &parts);
+        }
+        // 出力先の切り替えを使う時は、案内はアイテムが無い時だけアイテム領域の中央に出す
+        if selector.is_some() && self.entries.is_empty() {
+            let area = self.item_area();
+            let fw = (gfx.measure_small(FOOTER_HINT) + 16.0).min(self.width - 16.0);
+            let fr = Rect::new(
+                (self.width - fw) / 2.0,
+                area.y + (area.h - 24.0) / 2.0,
+                fw,
+                24.0,
+            );
+            crate::ui::pill(gfx, fr, false);
+            gfx.text(
+                FOOTER_HINT,
+                fr.inset(6.0, 0.0),
+                overlay_text,
+                TextStyle::Small,
             );
         }
-        gfx.pop_clip();
-
-        // 下部の案内
-        let footer = self.footer.as_deref().unwrap_or(FOOTER_HINT);
-        let fw = (gfx.measure_small(footer) + 16.0).min(self.width - 16.0);
-        let fr = Rect::new((self.width - fw) / 2.0, self.height - 8.0 - 24.0, fw, 24.0);
-        crate::ui::pill(gfx, fr, false);
-        gfx.text(footer, fr.inset(6.0, 0.0), overlay_text, TextStyle::Small);
 
         // ドラッグ中のボタン (掴んだ位置関係を保ってカーソルへ追従)
         if let Some(d) = &self.drag
@@ -1325,7 +1993,7 @@ impl App {
                 d.pointer.0 - d.grab.0,
                 d.pointer.1 - d.grab.1,
                 e.width,
-                BUTTON_H,
+                self.cell.button_h,
             );
             self.draw_button(e, r, true, 0.92);
         }
@@ -1334,6 +2002,56 @@ impl App {
 
         if animating {
             self.invalidate();
+        }
+    }
+
+    /// ページ切替の帯 (前へ・ページの点・次へ)。点が収まらない幅では「現在 / 全体」を描く。
+    fn draw_pager(&self) {
+        let gfx = &self.gfx;
+        let skin = crate::skin::palette();
+        let (prev, next, dots) = self.pager_parts();
+        for (r, hit, glyph, enabled) in [
+            (prev, Hit::PagePrev, "\u{E76B}", self.page > 0),
+            (next, Hit::PageNext, "\u{E76C}", self.page + 1 < self.pages),
+        ] {
+            if self.hover == hit && enabled {
+                crate::ui::pill(gfx, r, true);
+            }
+            let color = if enabled {
+                skin.overlay_text
+            } else {
+                skin.scrollbar.with_alpha(skin.scrollbar.3 * 0.5)
+            };
+            gfx.text(glyph, r, color, TextStyle::Glyph);
+        }
+        match dots {
+            Some(dots) => {
+                for (i, r) in dots.iter().enumerate() {
+                    let current = i == self.page;
+                    let d = if current || self.hover == Hit::PageDot(i) {
+                        7.0
+                    } else {
+                        5.0
+                    };
+                    let dot = Rect::new(r.x + (r.w - d) / 2.0, r.y + (r.h - d) / 2.0, d, d);
+                    let color = if current {
+                        skin.overlay_text
+                    } else {
+                        skin.scrollbar
+                    };
+                    gfx.fill_round(dot, d / 2.0, color);
+                }
+            }
+            None => {
+                let text = format!("{} / {}", self.page + 1, self.pages);
+                let left = prev.x + prev.w + 8.0;
+                gfx.text(
+                    &text,
+                    Rect::new(left, prev.y, next.x - 8.0 - left, prev.h),
+                    skin.overlay_text,
+                    TextStyle::Small,
+                );
+            }
         }
     }
 
@@ -1348,7 +2066,11 @@ impl App {
             } else {
                 None
             });
-        crate::ui::item_button(
+        let draw = match self.settings.window.button_shape {
+            ButtonShape::Wide => crate::ui::item_button,
+            ButtonShape::Square => crate::ui::item_tile,
+        };
+        draw(
             &self.gfx,
             r,
             &e.item.name,
@@ -1389,11 +2111,14 @@ impl App {
         let point = || window::point(self.hwnd, lparam);
         match msg {
             WM_PAINT => {
-                self.paint();
-                // SAFETY: 描画済みとして領域を確定する
+                // 先に領域を確定してから描く。アニメーション中は描画の中で次のフレームを
+                // 要求する (InvalidateRect) ので、描いた後に確定するとその要求まで消えてしまい、
+                // マウスを動かすまでアニメーションが止まる
+                // SAFETY: 自分のウィンドウの更新領域の確定
                 unsafe {
                     let _ = ValidateRect(Some(self.hwnd), None);
                 }
+                self.paint();
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => {
@@ -1459,7 +2184,9 @@ impl App {
                 let (x, y) = point();
                 self.on_right_up(x, y);
             }
-            WM_MOUSEWHEEL => self.on_wheel(((wparam.0 >> 16) & 0xFFFF) as i16),
+            // 縦のホイールは下へ回すと次のページ、横 (チルト・タッチパッド) は右で次のページ
+            WM_MOUSEWHEEL => self.on_wheel(-(((wparam.0 >> 16) & 0xFFFF) as i16 as i32)),
+            WM_MOUSEHWHEEL => self.on_wheel(((wparam.0 >> 16) & 0xFFFF) as i16 as i32),
             WM_DROPFILES => self.on_drop_files(HDROP(wparam.0 as *mut _)),
             WM_ACTIVATE => {
                 crate::log::debug(&format!(
@@ -1476,6 +2203,17 @@ impl App {
                 }
             }
             WM_TIMER if wparam.0 == TIMER_WATCH => self.watch(),
+            WM_TIMER if wparam.0 == TIMER_CLOCK => {
+                if self.is_visible() {
+                    self.tick_dashboard();
+                } else {
+                    self.kill_timer(TIMER_CLOCK);
+                }
+            }
+            WM_TIMER if wparam.0 == TIMER_DWELL => {
+                self.kill_timer(TIMER_DWELL);
+                self.on_dwell();
+            }
             WM_TIMER => {
                 // 見張り以外は 1 回限り
                 self.kill_timer(wparam.0);
@@ -1512,6 +2250,7 @@ impl App {
                 return None;
             }
             WM_APP_ICON => self.on_icons(),
+            WM_APP_AUDIO => self.refresh_audio(),
             WM_APP_DESKTOP => self.show_at(wparam.0 as i32, lparam.0 as i32),
             crate::settings::WM_APP_SETTINGS => self.on_settings_closed(wparam.0 == 1),
             crate::settings::WM_APP_PREVIEW => {
@@ -1602,6 +2341,16 @@ fn menu_swatch(c: Rgb, size: i32) -> Option<HBITMAP> {
             }
         }
         Some(bitmap)
+    }
+}
+
+/// アイコンを取得する画素サイズ。横長は従来どおり、正方形は大きく描くので大きめに取る。
+fn icon_px_for(hwnd: HWND, shape: ButtonShape) -> i32 {
+    // SAFETY: 有効なウィンドウ
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    match shape {
+        ButtonShape::Wide => ((ICON * dpi).ceil() as i32).max(32),
+        ButtonShape::Square => ((layout::TILE_ICON_MAX * dpi).ceil() as i32).max(48),
     }
 }
 

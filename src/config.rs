@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 pub const DEFAULT_COLUMN_WIDTH: f64 = 280.0;
 pub const MIN_COLUMN_WIDTH: f64 = 200.0;
 pub const MAX_COLUMN_WIDTH: f64 = 600.0;
+/// 正方形ボタン表示の1列の幅 (既定・下限・上限)。ボタンの高さは列幅に揃う
+pub const DEFAULT_SQUARE_WIDTH: f64 = 96.0;
+pub const MIN_SQUARE_WIDTH: f64 = 78.0;
+pub const MAX_SQUARE_WIDTH: f64 = 240.0;
 pub const DEFAULT_HEIGHT: f64 = 600.0;
 pub const MIN_INNER_SIZE: f64 = 200.0;
 pub const DEFAULT_SHADOW_OPACITY: i32 = 40;
@@ -28,10 +32,50 @@ pub const DEFAULT_GROUP_COLORS: [Rgb; BUTTON_COLORS - 1] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+/// アイテムボタンの形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ButtonShape {
+    /// 従来の横長 (左にアイコン、右に名前)
+    #[default]
+    Wide,
+    /// 正方形 (上にアイコン、下に名前)
+    Square,
+}
+
+impl ButtonShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Square => "square",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wide" => Some(Self::Wide),
+            "square" => Some(Self::Square),
+            _ => None,
+        }
+    }
+
+    /// 1列の幅の設定範囲。
+    pub fn column_width_range(self) -> (f64, f64) {
+        match self {
+            Self::Wide => (MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH),
+            Self::Square => (MIN_SQUARE_WIDTH, MAX_SQUARE_WIDTH),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSettings {
-    /// 1列の基準幅 (実ウィンドウ幅ではない)
+    /// 横長ボタンの1列の基準幅 (実ウィンドウ幅ではない)
     pub width: f64,
+    pub button_shape: ButtonShape,
+    /// 正方形ボタンの1列の基準幅。横長とは別に覚える (形を切り替えても互いの値を保つ)
+    pub square_width: f64,
+    /// 呼び出し時に前回のページを表示する (false なら常に 1 ページ目)
+    pub remember_page: bool,
     /// 実ウィンドウの内側幅・高さ (DIP)。未保存なら None
     pub inner_width: Option<f64>,
     pub inner_height: Option<f64>,
@@ -43,6 +87,9 @@ impl Default for WindowSettings {
     fn default() -> Self {
         Self {
             width: DEFAULT_COLUMN_WIDTH,
+            button_shape: ButtonShape::Wide,
+            square_width: DEFAULT_SQUARE_WIDTH,
+            remember_page: false,
             inner_width: None,
             inner_height: None,
             shadow: true,
@@ -52,9 +99,28 @@ impl Default for WindowSettings {
 }
 
 impl WindowSettings {
+    /// いまのボタンの形の1列の基準幅。レイアウトとスナップはこの値を使う。
+    pub fn column_width(&self) -> f64 {
+        match self.button_shape {
+            ButtonShape::Wide => self.width,
+            ButtonShape::Square => self.square_width,
+        }
+    }
+
+    /// いまのボタンの形の1列の基準幅を、その形の範囲へ補正して変える。
+    pub fn set_column_width(&mut self, value: f64) {
+        let (min, max) = self.button_shape.column_width_range();
+        let value = value.clamp(min, max);
+        match self.button_shape {
+            ButtonShape::Wide => self.width = value,
+            ButtonShape::Square => self.square_width = value,
+        }
+    }
+
     /// 起動時に使う内側幅。未保存の旧設定では列幅。
     pub fn effective_inner_width(&self) -> f64 {
-        self.inner_width.unwrap_or(self.width.max(MIN_INNER_SIZE))
+        self.inner_width
+            .unwrap_or(self.column_width().max(MIN_INNER_SIZE))
     }
 
     /// 起動時に使う内側高さ。未保存の旧設定では 600。
@@ -164,6 +230,32 @@ impl Backdrop {
     }
 }
 
+/// 上部の情報エリア (時計・CPU・GPU・ドライブ)。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DashboardSettings {
+    /// 旧設定では項目がないので表示しない (従来の外観のまま)
+    pub enabled: bool,
+    /// 表示するドライブ (大文字の英字、昇順)。空なら固定ドライブをすべて表示する
+    pub drives: Vec<char>,
+}
+
+/// オーディオ出力の切り替え先 1 つ。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AudioDevice {
+    /// Windows のデバイスの固有 ID (空なら未選択)
+    pub id: String,
+    /// 下部に表示する名前 (空ならデバイス名から)
+    pub name: String,
+}
+
+/// 下部のオーディオ出力の切り替え。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AudioSettings {
+    /// 旧設定では項目がないので表示しない (下部は従来どおりの案内)
+    pub enabled: bool,
+    pub devices: [AudioDevice; 2],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub window: WindowSettings,
@@ -179,6 +271,8 @@ pub struct Settings {
     pub desktop_double_click: bool,
     /// スキンの id ([`crate::skin::SKINS`])。知らない id は既定のスキンとして読む
     pub skin: String,
+    pub dashboard: DashboardSettings,
+    pub audio: AudioSettings,
 }
 
 impl Default for Settings {
@@ -193,6 +287,8 @@ impl Default for Settings {
             item_button: ItemButtonSettings::default(),
             desktop_double_click: false,
             skin: crate::skin::default_id().to_owned(),
+            dashboard: DashboardSettings::default(),
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -241,6 +337,13 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         if let Some(width) = number(w.get("width")) {
             s.window.width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
         }
+        s.window.button_shape = string(w.get("button_shape"))
+            .and_then(ButtonShape::parse)
+            .unwrap_or_default();
+        if let Some(width) = number(w.get("square_width")) {
+            s.window.square_width = width.clamp(MIN_SQUARE_WIDTH, MAX_SQUARE_WIDTH);
+        }
+        s.window.remember_page = boolean(w.get("remember_page")).unwrap_or(false);
         s.window.inner_width = number(w.get("inner_width")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.inner_height = number(w.get("inner_height")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.shadow = boolean(w.get("shadow")).unwrap_or(true);
@@ -287,6 +390,42 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         .filter(|id| crate::skin::index_of(id).is_some())
         .unwrap_or(crate::skin::default_id())
         .to_owned();
+    if let Some(Value::Object(a)) = node.get("audio") {
+        read_audio(a, &mut s.audio);
+    }
+    if let Some(Value::Object(d)) = node.get("dashboard") {
+        s.dashboard.enabled = boolean(d.get("enabled")).unwrap_or(false);
+        if let Some(Value::Array(drives)) = d.get("drives") {
+            s.dashboard.drives = normalize_drives(drives.iter().filter_map(|v| {
+                let mut c = v.as_str()?.chars();
+                c.next()
+            }));
+        }
+    }
+}
+
+fn read_audio(node: &Map<String, Value>, a: &mut AudioSettings) {
+    a.enabled = boolean(node.get("enabled")).unwrap_or(false);
+    if let Some(Value::Array(devices)) = node.get("devices") {
+        for (slot, v) in a.devices.iter_mut().zip(devices) {
+            if let Value::Object(d) = v {
+                slot.id = string(d.get("id")).unwrap_or_default().trim().to_owned();
+                slot.name = string(d.get("name")).unwrap_or_default().trim().to_owned();
+            }
+        }
+    }
+}
+
+/// ドライブ文字を大文字の英字だけにし、重複を除いて昇順に並べる。
+pub fn normalize_drives(letters: impl IntoIterator<Item = char>) -> Vec<char> {
+    let mut v: Vec<char> = letters
+        .into_iter()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(char::is_ascii_uppercase)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 fn read_items(array: &[Value]) -> Vec<Item> {
@@ -354,6 +493,9 @@ pub fn serialize(config: &Config) -> String {
     let s = &config.settings;
     let mut window = Map::new();
     window.insert("width".into(), json!(s.window.width));
+    window.insert("button_shape".into(), json!(s.window.button_shape.as_str()));
+    window.insert("square_width".into(), json!(s.window.square_width));
+    window.insert("remember_page".into(), json!(s.window.remember_page));
     if let Some(w) = s.window.inner_width {
         window.insert("inner_width".into(), json!(w));
     }
@@ -387,6 +529,14 @@ pub fn serialize(config: &Config) -> String {
             },
             "desktop_double_click": s.desktop_double_click,
             "skin": s.skin,
+            "audio": {
+                "enabled": s.audio.enabled,
+                "devices": s.audio.devices.iter().map(|d| json!({ "id": d.id, "name": d.name })).collect::<Vec<_>>(),
+            },
+            "dashboard": {
+                "enabled": s.dashboard.enabled,
+                "drives": s.dashboard.drives.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            },
         },
         "items": config.items.iter().map(item_json).collect::<Vec<_>>(),
     });
@@ -499,6 +649,9 @@ mod tests {
         let mut c = Config::default();
         c.settings.window = WindowSettings {
             width: 300.0,
+            button_shape: ButtonShape::Square,
+            square_width: 120.0,
+            remember_page: true,
             inner_width: Some(600.0),
             inner_height: Some(450.0),
             shadow: false,
@@ -527,6 +680,23 @@ mod tests {
         };
         c.settings.desktop_double_click = true;
         c.settings.skin = "fallout".into();
+        c.settings.audio = AudioSettings {
+            enabled: true,
+            devices: [
+                AudioDevice {
+                    id: "{0.0.0.00000000}.{aaaa}".into(),
+                    name: "SPEAKER".into(),
+                },
+                AudioDevice {
+                    id: "{0.0.0.00000000}.{bbbb}".into(),
+                    name: "ヘッドホン".into(),
+                },
+            ],
+        };
+        c.settings.dashboard = DashboardSettings {
+            enabled: true,
+            drives: vec!['C', 'E'],
+        };
         c.items.push(Item {
             name: "Example".into(),
             path: r"C:\Path\To\Example.exe".into(),
@@ -550,6 +720,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.settings.window.width, 250.0);
+        assert_eq!(c.settings.window.button_shape, ButtonShape::Wide);
+        assert_eq!(c.settings.window.square_width, DEFAULT_SQUARE_WIDTH);
+        assert!(!c.settings.window.remember_page);
+        assert_eq!(c.settings.dashboard, DashboardSettings::default());
+        assert_eq!(c.settings.audio, AudioSettings::default());
+        assert_eq!(c.settings.window.column_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_height(), 600.0);
         assert!(c.settings.window.shadow);
@@ -661,6 +837,56 @@ mod tests {
                 .width,
             200.0
         );
+    }
+
+    #[test]
+    fn button_shape_and_square_width() {
+        let window = |json: &str| parse(json).unwrap().0.settings.window;
+        let w = window(r#"{"settings":{"window":{"button_shape":"square","square_width":10}}}"#);
+        assert_eq!(w.button_shape, ButtonShape::Square);
+        assert_eq!(w.square_width, MIN_SQUARE_WIDTH);
+        assert_eq!(w.column_width(), MIN_SQUARE_WIDTH);
+        let w = window(r#"{"settings":{"window":{"button_shape":"hex","square_width":9999}}}"#);
+        assert_eq!(w.button_shape, ButtonShape::Wide);
+        assert_eq!(w.square_width, MAX_SQUARE_WIDTH);
+        assert_eq!(w.column_width(), DEFAULT_COLUMN_WIDTH);
+
+        // 形ごとの範囲で補正し、もう一方の形の値は変えない
+        let mut w = WindowSettings::default();
+        w.set_column_width(50.0);
+        assert_eq!(
+            (w.width, w.square_width),
+            (MIN_COLUMN_WIDTH, DEFAULT_SQUARE_WIDTH)
+        );
+        w.button_shape = ButtonShape::Square;
+        w.set_column_width(50.0);
+        assert_eq!(
+            (w.width, w.square_width),
+            (MIN_COLUMN_WIDTH, MIN_SQUARE_WIDTH)
+        );
+        assert_eq!(w.effective_inner_width(), MIN_INNER_SIZE);
+    }
+
+    #[test]
+    fn dashboard_drives_are_normalized() {
+        let (c, _) = parse(
+            r#"{"settings":{"dashboard":{"enabled":true,"drives":["e","C","1","E",5,"Dxx"]}}}"#,
+        )
+        .unwrap();
+        assert!(c.settings.dashboard.enabled);
+        assert_eq!(c.settings.dashboard.drives, vec!['C', 'D', 'E']);
+    }
+
+    #[test]
+    fn audio_devices_tolerate_bad_values() {
+        let (c, _) = parse(
+            r#"{"settings":{"audio":{"enabled":true,"devices":[{"id":" X ","name":5},"bad",{"id":"Y"}]}}}"#,
+        )
+        .unwrap();
+        assert!(c.settings.audio.enabled);
+        assert_eq!(c.settings.audio.devices[0].id, "X");
+        assert_eq!(c.settings.audio.devices[0].name, "");
+        assert_eq!(c.settings.audio.devices[1], AudioDevice::default());
     }
 
     #[test]
