@@ -67,6 +67,14 @@ pub struct Palette {
     pub icon_tint: Option<Color>,
     /// 走査線の濃さ (0.0 でなし)
     pub scanlines: f32,
+
+    // ── 上部の情報エリア ──
+    /// 時計や数値の字体の候補 (先頭から順に、インストールされている最初のもの)
+    pub display_fonts: &'static [&'static str],
+    /// グラフ・バー・表示灯の色 (通常 / 高負荷・残りわずか / 限界)
+    pub meter: Color,
+    pub meter_warn: Color,
+    pub meter_alert: Color,
 }
 
 impl Palette {
@@ -114,6 +122,11 @@ pub const STANDARD: Palette = Palette {
     scrollbar: Color::rgba(0xFF, 0xFF, 0xFF, 0x50),
     icon_tint: None,
     scanlines: 0.0,
+    // 計器の目盛りのような字体と、オーディオ機器のメーター照明のような淡い青
+    display_fonts: &["Bahnschrift", "Segoe UI"],
+    meter: rgb(0x7C, 0xC8, 0xFF),
+    meter_warn: rgb(0xFF, 0xB8, 0x4D),
+    meter_alert: rgb(0xFF, 0x5C, 0x4D),
 };
 
 /// 核戦争後の世界を描いたゲームに出てくる、緑の蛍光体のレトロフューチャーな端末画面風。
@@ -144,6 +157,10 @@ pub const FALLOUT: Palette = Palette {
     scrollbar: Color::rgba(0x1A, 0xFF, 0x80, 0x90),
     icon_tint: Some(rgb(0x1A, 0xFF, 0x80)),
     scanlines: 0.16,
+    display_fonts: &["Consolas", "Lucida Console", "Segoe UI"],
+    meter: rgb(0x1A, 0xFF, 0x80),
+    meter_warn: rgb(0xE6, 0xE6, 0x5A),
+    meter_alert: rgb(0xFF, 0x9A, 0x3C),
 };
 
 /// 選べるスキンの一覧。先頭が既定。

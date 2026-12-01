@@ -151,6 +151,63 @@ pub fn tile_parts(w: f32, h: f32) -> TileParts {
     }
 }
 
+// ───────────── 上部の情報エリア ─────────────
+
+/// 情報エリアの左右の余白
+pub const DASH_PAD_X: f32 = 14.0;
+/// 時計・CPU・GPU の 1 段の高さ
+pub const DASH_METER_H: f32 = 62.0;
+/// ドライブの 1 行の高さ
+pub const DASH_DRIVE_H: f32 = 18.0;
+const DASH_TOP: f32 = 2.0;
+const DASH_GAP: f32 = 8.0;
+const DASH_BOTTOM: f32 = 12.0;
+/// 時計・計器 1 つの最小幅と、ドライブ 1 つの最小幅
+const DASH_BLOCK_MIN_W: f32 = 132.0;
+const DASH_DRIVE_MIN_W: f32 = 124.0;
+
+/// 情報エリアの配置。幅と項目数だけで決まり、ボタンの大きさには依存しない。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dash {
+    /// 時計と計器 (CPU・GPU) を並べる列数・段数
+    pub block_cols: usize,
+    pub block_rows: usize,
+    /// ドライブを並べる列数・行数
+    pub drive_cols: usize,
+    pub drive_rows: usize,
+    /// 時計・計器の段の上端と、ドライブの行の上端 (情報エリアの上端から)
+    pub blocks_y: f32,
+    pub drives_y: f32,
+    pub height: f32,
+}
+
+/// 幅 `width` に、時計 + 計器 `meters` 個とドライブ `drives` 個を並べる。
+/// 狭い時は段を増やす (横にはみ出さない)。
+pub fn dashboard(width: f32, meters: usize, drives: usize) -> Dash {
+    let inner = (width - DASH_PAD_X * 2.0).max(1.0);
+    let blocks = 1 + meters;
+    let block_cols = ((inner / DASH_BLOCK_MIN_W) as usize).clamp(1, blocks);
+    let block_rows = blocks.div_ceil(block_cols);
+    let drive_cols = ((inner / DASH_DRIVE_MIN_W) as usize).clamp(1, drives.max(1));
+    let drive_rows = drives.div_ceil(drive_cols);
+    let blocks_y = DASH_TOP;
+    let drives_y = blocks_y + block_rows as f32 * DASH_METER_H + DASH_GAP;
+    let height = if drives > 0 {
+        drives_y + drive_rows as f32 * DASH_DRIVE_H + DASH_BOTTOM
+    } else {
+        blocks_y + block_rows as f32 * DASH_METER_H + DASH_BOTTOM
+    };
+    Dash {
+        block_cols,
+        block_rows,
+        drive_cols,
+        drive_rows,
+        blocks_y,
+        drives_y,
+        height,
+    }
+}
+
 /// 上部表示用の文字列 `幅×高さ N列`。
 pub fn status_text(width: f64, height: f64, columns: usize) -> String {
     format!("{}×{} {}列", width.round(), height.round(), columns)
@@ -244,6 +301,25 @@ mod tests {
         assert!(tile_parts(70.0, 70.0).icon.2 < tile_parts(120.0, 120.0).icon.2);
         assert!(tile_parts(70.0, 70.0).font_size < tile_parts(120.0, 120.0).font_size);
         assert_eq!(tile_parts(232.0, 232.0).icon.2, TILE_ICON_MAX);
+    }
+
+    #[test]
+    fn dashboard_wraps_when_narrow() {
+        // 十分な幅: 時計・CPU・GPU が 1 段、ドライブ 5 個は 3 列 × 2 行
+        let d = dashboard(468.0, 2, 5);
+        assert_eq!((d.block_cols, d.block_rows), (3, 1));
+        assert_eq!((d.drive_cols, d.drive_rows), (3, 2));
+        assert_eq!(d.height, 2.0 + 62.0 + 8.0 + 36.0 + 12.0);
+        // 狭い: 段を増やす
+        let d = dashboard(234.0, 2, 2);
+        assert_eq!((d.block_cols, d.block_rows), (1, 3));
+        assert_eq!((d.drive_cols, d.drive_rows), (1, 2));
+        // GPU なし・ドライブなし
+        let d = dashboard(468.0, 1, 0);
+        assert_eq!((d.block_cols, d.block_rows, d.drive_rows), (2, 1, 0));
+        assert_eq!(d.height, 2.0 + 62.0 + 12.0);
+        // 幅が変わらなければ高さも変わらない (ボタンの大きさに依存しない)
+        assert_eq!(dashboard(700.0, 2, 3), dashboard(700.0, 2, 3));
     }
 
     #[test]

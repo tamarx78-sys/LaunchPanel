@@ -230,6 +230,15 @@ impl Backdrop {
     }
 }
 
+/// 上部の情報エリア (時計・CPU・GPU・ドライブ)。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DashboardSettings {
+    /// 旧設定では項目がないので表示しない (従来の外観のまま)
+    pub enabled: bool,
+    /// 表示するドライブ (大文字の英字、昇順)。空なら固定ドライブをすべて表示する
+    pub drives: Vec<char>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub window: WindowSettings,
@@ -245,6 +254,7 @@ pub struct Settings {
     pub desktop_double_click: bool,
     /// スキンの id ([`crate::skin::SKINS`])。知らない id は既定のスキンとして読む
     pub skin: String,
+    pub dashboard: DashboardSettings,
 }
 
 impl Default for Settings {
@@ -259,6 +269,7 @@ impl Default for Settings {
             item_button: ItemButtonSettings::default(),
             desktop_double_click: false,
             skin: crate::skin::default_id().to_owned(),
+            dashboard: DashboardSettings::default(),
         }
     }
 }
@@ -360,6 +371,27 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         .filter(|id| crate::skin::index_of(id).is_some())
         .unwrap_or(crate::skin::default_id())
         .to_owned();
+    if let Some(Value::Object(d)) = node.get("dashboard") {
+        s.dashboard.enabled = boolean(d.get("enabled")).unwrap_or(false);
+        if let Some(Value::Array(drives)) = d.get("drives") {
+            s.dashboard.drives = normalize_drives(drives.iter().filter_map(|v| {
+                let mut c = v.as_str()?.chars();
+                c.next()
+            }));
+        }
+    }
+}
+
+/// ドライブ文字を大文字の英字だけにし、重複を除いて昇順に並べる。
+pub fn normalize_drives(letters: impl IntoIterator<Item = char>) -> Vec<char> {
+    let mut v: Vec<char> = letters
+        .into_iter()
+        .map(|c| c.to_ascii_uppercase())
+        .filter(char::is_ascii_uppercase)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 fn read_items(array: &[Value]) -> Vec<Item> {
@@ -463,6 +495,10 @@ pub fn serialize(config: &Config) -> String {
             },
             "desktop_double_click": s.desktop_double_click,
             "skin": s.skin,
+            "dashboard": {
+                "enabled": s.dashboard.enabled,
+                "drives": s.dashboard.drives.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            },
         },
         "items": config.items.iter().map(item_json).collect::<Vec<_>>(),
     });
@@ -606,6 +642,10 @@ mod tests {
         };
         c.settings.desktop_double_click = true;
         c.settings.skin = "fallout".into();
+        c.settings.dashboard = DashboardSettings {
+            enabled: true,
+            drives: vec!['C', 'E'],
+        };
         c.items.push(Item {
             name: "Example".into(),
             path: r"C:\Path\To\Example.exe".into(),
@@ -632,6 +672,7 @@ mod tests {
         assert_eq!(c.settings.window.button_shape, ButtonShape::Wide);
         assert_eq!(c.settings.window.square_width, DEFAULT_SQUARE_WIDTH);
         assert!(!c.settings.window.remember_page);
+        assert_eq!(c.settings.dashboard, DashboardSettings::default());
         assert_eq!(c.settings.window.column_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_height(), 600.0);
@@ -772,6 +813,16 @@ mod tests {
             (MIN_COLUMN_WIDTH, MIN_SQUARE_WIDTH)
         );
         assert_eq!(w.effective_inner_width(), MIN_INNER_SIZE);
+    }
+
+    #[test]
+    fn dashboard_drives_are_normalized() {
+        let (c, _) = parse(
+            r#"{"settings":{"dashboard":{"enabled":true,"drives":["e","C","1","E",5,"Dxx"]}}}"#,
+        )
+        .unwrap();
+        assert!(c.settings.dashboard.enabled);
+        assert_eq!(c.settings.dashboard.drives, vec!['C', 'D', 'E']);
     }
 
     #[test]

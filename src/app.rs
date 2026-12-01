@@ -51,6 +51,10 @@ const TIMER_RETRY: usize = 4;
 /// ドラッグ中にアイテム領域の左右端で止まった時のページ送り
 const TIMER_DWELL: usize = 5;
 const DWELL_MS: u32 = 450;
+/// 情報エリアの更新 (表示中だけ、毎秒ちょうどに)
+const TIMER_CLOCK: usize = 6;
+/// 情報エリアを置いてもアイテム領域にこれだけ残らない高さでは、情報エリアを出さない
+const MIN_LAUNCHER_H: f32 = 56.0;
 const WATCH_INTERVAL_MS: u32 = 500;
 const RETRY_INTERVAL_MS: u32 = 120;
 const MAX_RETRIES: u32 = 3;
@@ -112,6 +116,8 @@ enum Hit {
     Gear,
     Pin,
     Item(u64),
+    /// 上部の情報エリア (左右のドラッグでページ切替)
+    Info,
     /// アイテム領域のアイテムがない所 (左右のドラッグでページ切替)
     Background,
     PagePrev,
@@ -248,6 +254,12 @@ pub struct App {
     icon_px: i32,
     /// 起動時に要求したアイコンのうち、まだ届いていない件数 (揃ったら所要時間をログへ書いて None)
     startup_icons: Option<usize>,
+    /// 情報エリアの収集 (表示しない設定なら None) と、描画に使う最新の写し
+    monitor: Option<crate::monitor::Monitor>,
+    stats: crate::monitor::Stats,
+    dash: layout::Dash,
+    /// 情報エリアの高さ (出さない時は 0)
+    info_h: f32,
 }
 
 impl App {
@@ -255,6 +267,11 @@ impl App {
         let gfx = Gfx::new()?;
         let icon_px = icon_px_for(hwnd, config.settings.window.button_shape);
         let icons = IconLoader::new(hwnd, WM_APP_ICON);
+        // 情報エリアの履歴は表示前から集め始める
+        let d = &config.settings.dashboard;
+        let monitor = d
+            .enabled
+            .then(|| crate::monitor::Monitor::start(d.drives.clone()));
         // 取得失敗時のアイコンは LaunchPanel 自身のアイコン
         if let Ok(exe) = std::env::current_exe() {
             icons.request(FALLBACK_ICON_ID, &exe.to_string_lossy(), icon_px);
@@ -309,6 +326,10 @@ impl App {
             icon_px,
             // 全アイテム + 取得失敗時のアイコン
             startup_icons: Some(config.items.len() + 1),
+            monitor,
+            stats: Default::default(),
+            dash: layout::dashboard(0.0, 0, 0),
+            info_h: 0.0,
         });
         for item in config.items {
             app.push_entry(item);
@@ -440,6 +461,7 @@ impl App {
             self.foreground_failed(before);
         }
         self.set_timer(TIMER_WATCH, WATCH_INTERVAL_MS);
+        self.tick_dashboard();
         self.invalidate();
     }
 
@@ -566,6 +588,8 @@ impl App {
         self.set_topmost(false);
         self.kill_timer(TIMER_WATCH);
         self.kill_timer(TIMER_RETRY);
+        // 非表示の間は描かない (収集は別のスレッドで続く)
+        self.kill_timer(TIMER_CLOCK);
         // SAFETY: 自分のウィンドウの非表示
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -659,9 +683,57 @@ impl App {
         }
     }
 
-    /// 上部と下部の帯を除いた高さ (ページ切替の帯を含む)。
+    /// アイテム領域の上端 (上部の帯と情報エリアの下)。
+    fn items_top(&self) -> f32 {
+        TOP_BAR + self.info_h
+    }
+
+    /// 上部の帯・情報エリア・下部の帯を除いた高さ (ページ切替の帯を含む)。
     fn body_height(&self) -> f32 {
-        (self.height - TOP_BAR - FOOTER).max(0.0)
+        (self.height - self.items_top() - FOOTER).max(0.0)
+    }
+
+    fn info_rect(&self) -> Rect {
+        Rect::new(0.0, TOP_BAR, self.width, self.info_h)
+    }
+
+    /// 情報エリアの配置と高さを、幅・項目数から決める。高さが足りなければ出さない。
+    fn update_dash(&mut self) {
+        if self.monitor.is_none() {
+            self.info_h = 0.0;
+            return;
+        }
+        self.dash = layout::dashboard(
+            self.width,
+            crate::dashboard::meter_count(&self.stats),
+            self.stats.drive_slots,
+        );
+        let room = self.height - TOP_BAR - FOOTER;
+        self.info_h = if room - self.dash.height >= MIN_LAUNCHER_H {
+            self.dash.height
+        } else {
+            0.0
+        };
+    }
+
+    /// 情報エリアの値を取り直して描き、次の秒の変わり目に再び呼ばれるようにする。
+    /// 項目数 (ドライブの増減・GPU の有無) が変われば並べ直す。
+    fn tick_dashboard(&mut self) {
+        let Some(monitor) = &self.monitor else {
+            self.kill_timer(TIMER_CLOCK);
+            return;
+        };
+        let stats = monitor.snapshot();
+        let shape_changed = stats.drive_slots != self.stats.drive_slots
+            || stats.gpu.is_some() != self.stats.gpu.is_some();
+        self.stats = stats;
+        if shape_changed {
+            self.relayout(self.drag.is_some());
+        }
+        // SAFETY: 出力専用の呼び出し
+        let ms = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMilliseconds;
+        self.set_timer(TIMER_CLOCK, 1000 - ms.min(999) as u32 + 15);
+        self.invalidate();
     }
 
     /// アイテムを並べる領域。複数ページの時は下端からページ切替の帯を除く。
@@ -669,7 +741,7 @@ impl App {
         let pager = if self.pages > 1 { PAGER_H } else { 0.0 };
         Rect::new(
             0.0,
-            TOP_BAR,
+            self.items_top(),
             self.width,
             (self.body_height() - pager).max(0.0),
         )
@@ -678,7 +750,7 @@ impl App {
     fn pager_rect(&self) -> Rect {
         Rect::new(
             0.0,
-            TOP_BAR + self.body_height() - PAGER_H,
+            self.items_top() + self.body_height() - PAGER_H,
             self.width,
             PAGER_H,
         )
@@ -698,6 +770,7 @@ impl App {
         if self.width <= 0.0 {
             return;
         }
+        self.update_dash();
         let order: Vec<u64> = match &self.drag {
             Some(d) => d.order.clone(),
             None => self.entries.iter().map(|e| e.id).collect(),
@@ -851,6 +924,9 @@ impl App {
             }
             return Hit::Caption;
         }
+        if self.info_h > 0.0 && self.info_rect().contains(x, y) {
+            return Hit::Info;
+        }
         if self.pages > 1 && self.pager_rect().contains(x, y) {
             let (prev, next, dots) = self.pager_parts();
             if prev.contains(x, y) {
@@ -865,7 +941,7 @@ impl App {
             return Hit::Background;
         }
         if self.item_area().contains(x, y) {
-            let (cx, cy) = (x + self.view_x, y - TOP_BAR);
+            let (cx, cy) = (x + self.view_x, y - self.items_top());
             for e in &self.entries {
                 if Rect::new(e.target.0, e.target.1, e.width, self.cell.button_h).contains(cx, cy) {
                     return Hit::Item(e.id);
@@ -954,7 +1030,10 @@ impl App {
             }
             Hit::Item(id) => {
                 let Some(e) = self.entry(id) else { return };
-                let grab = (x - (e.pos.0 - self.view_x), y - (TOP_BAR + e.pos.1));
+                let grab = (
+                    x - (e.pos.0 - self.view_x),
+                    y - (self.items_top() + e.pos.1),
+                );
                 self.press = Some(Press {
                     id,
                     start: (x, y),
@@ -963,7 +1042,7 @@ impl App {
                 // SAFETY: マウスキャプチャ
                 unsafe { SetCapture(self.hwnd) };
             }
-            Hit::Background if self.pages > 1 => {
+            Hit::Background | Hit::Info if self.pages > 1 => {
                 self.swipe = Some(Swipe {
                     start_x: x,
                     start_view: self.view_x,
@@ -1269,7 +1348,7 @@ impl App {
             self.invalidate();
             return;
         }
-        let (cx, cy) = (x + self.view_target, y - TOP_BAR);
+        let (cx, cy) = (x + self.view_target, y - self.items_top());
         if let Some(&(target, slot)) = self.slots.iter().find(|(_, r)| r.contains(cx, cy)) {
             let drag = self.drag.as_mut().unwrap();
             if target != drag.id {
@@ -1309,7 +1388,7 @@ impl App {
         let changed = drag.order != self.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         let floating = (
             drag.pointer.0 - drag.grab.0 + self.view_x,
-            drag.pointer.1 - drag.grab.1 - TOP_BAR,
+            drag.pointer.1 - drag.grab.1 - self.items_top(),
         );
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == drag.id) {
             e.pos = floating;
@@ -1513,6 +1592,20 @@ impl App {
         if shape_changed {
             self.reload_icons();
         }
+        if old.dashboard != self.settings.dashboard {
+            let d = &self.settings.dashboard;
+            match (&self.monitor, d.enabled) {
+                (None, true) => {
+                    self.monitor = Some(crate::monitor::Monitor::start(d.drives.clone()))
+                }
+                (Some(_), false) => {
+                    self.monitor = None;
+                    self.stats = Default::default();
+                }
+                (Some(m), true) => m.set_drives(d.drives.clone()),
+                (None, false) => {}
+            }
+        }
         if old.desktop_double_click != self.settings.desktop_double_click {
             if self.settings.desktop_double_click {
                 if !desktop::start(on_desktop_double_click) {
@@ -1524,6 +1617,8 @@ impl App {
         }
         self.save();
         self.relayout(false);
+        // 情報エリアを出した・消した時は、すぐに描き直して毎秒の更新を始める・止める
+        self.tick_dashboard();
         if old.hotkey != self.settings.hotkey {
             self.show_footer("ホットキーの変更は次回起動時に有効になります");
         }
@@ -1670,6 +1765,13 @@ impl App {
             } else {
                 gfx.text(glyph, rect, overlay_text, TextStyle::Glyph);
             }
+        }
+
+        // 情報エリア
+        if self.info_h > 0.0 {
+            // SAFETY: 出力専用の呼び出し
+            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            crate::dashboard::draw(gfx, self.info_rect(), &self.dash, &self.stats, &now);
         }
 
         // アイテム
@@ -1920,6 +2022,13 @@ impl App {
                 }
             }
             WM_TIMER if wparam.0 == TIMER_WATCH => self.watch(),
+            WM_TIMER if wparam.0 == TIMER_CLOCK => {
+                if self.is_visible() {
+                    self.tick_dashboard();
+                } else {
+                    self.kill_timer(TIMER_CLOCK);
+                }
+            }
             WM_TIMER if wparam.0 == TIMER_DWELL => {
                 self.kill_timer(TIMER_DWELL);
                 self.on_dwell();

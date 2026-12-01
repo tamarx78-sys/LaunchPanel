@@ -117,6 +117,10 @@ enum T {
     Modifier(usize),
     Key,
     Desktop,
+    /// 上部の情報エリアの表示
+    Dashboard,
+    /// 表示するドライブ ([`SettingsDialog::drives`] の番号)
+    Drive(usize),
     Ok,
     Cancel,
     // 色の選択パネル (クライアント座標)
@@ -183,6 +187,8 @@ struct SettingsDialog {
     picker: Option<Picker>,
     tracking_leave: bool,
     finished: bool,
+    /// 開いた時に存在したドライブ (情報エリアに表示するドライブの選択肢)
+    drives: Vec<(char, crate::monitor::DriveKind)>,
 }
 
 impl SettingsDialog {
@@ -213,6 +219,7 @@ impl SettingsDialog {
             picker: None,
             tracking_leave: false,
             finished: false,
+            drives: crate::monitor::available_drives(),
         }
     }
 
@@ -356,6 +363,49 @@ impl SettingsDialog {
                 self.draft.window.button_shape.column_width_range().0,
                 self.draft.window.button_shape.column_width_range().1,
             ),
+            ui::pal().muted,
+        );
+        y += 12.0;
+
+        // 情報エリア
+        heading(&mut l, &mut y, "情報エリア");
+        row(
+            &mut l,
+            &mut y,
+            "上部に時計・CPU・GPU・ドライブを表示",
+            T::Dashboard,
+            46.0,
+            24.0,
+        );
+        l.texts.push((
+            "表示するドライブ".into(),
+            Rect::new(MARGIN, y, cw, ROW),
+            ui::pal().text,
+            TextStyle::Label,
+        ));
+        // ドライブ文字のボタンを右詰めで並べ、入りきらなければ次の行へ
+        let (bw, gap) = (44.0, 6.0);
+        let per_line = (((cw - 150.0 + gap) / (bw + gap)) as usize).max(1);
+        for (i, _) in self.drives.iter().enumerate() {
+            let (line, pos) = (i / per_line, i % per_line);
+            let n = (self.drives.len() - line * per_line).min(per_line);
+            let x = right - (n - pos) as f32 * (bw + gap) + gap;
+            l.controls.push((
+                T::Drive(i),
+                Rect::new(
+                    x,
+                    y + line as f32 * (CTRL_H + 6.0) + (ROW - CTRL_H) / 2.0,
+                    bw,
+                    CTRL_H,
+                ),
+            ));
+        }
+        let lines = self.drives.len().div_ceil(per_line).max(1);
+        y += ROW + (lines - 1) as f32 * (CTRL_H + 6.0);
+        caption(
+            &mut l,
+            &mut y,
+            "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
             ui::pal().muted,
         );
         y += 12.0;
@@ -633,6 +683,7 @@ impl SettingsDialog {
     fn enabled(&self, t: T) -> bool {
         match t {
             T::ShadowOpacity => self.draft.window.shadow,
+            T::Drive(_) => self.draft.dashboard.enabled,
             // ぼかしは壁紙ぼかしか背景画像の時だけ効く
             T::Blur => {
                 !self.draft.background_image.is_empty()
@@ -708,6 +759,27 @@ impl SettingsDialog {
         if let Some(r) = self.control_rect(t) {
             self.set_percent(t, (ui::slider_frac(r, x) * 100.0).round() as i32);
         }
+    }
+
+    /// 情報エリアに表示するドライブか。選んでいない (自動) 時は固定ドライブ。
+    fn drive_shown(&self, i: usize) -> bool {
+        let (letter, kind) = self.drives[i];
+        let selected = &self.draft.dashboard.drives;
+        if selected.is_empty() {
+            kind == crate::monitor::DriveKind::Fixed
+        } else {
+            selected.contains(&letter)
+        }
+    }
+
+    /// ドライブの表示を切り替える。自動 (未選択) からは、いま表示している固定ドライブを起点にする。
+    /// すべて外したら自動に戻る。
+    fn toggle_drive(&mut self, i: usize) {
+        let shown: Vec<char> = (0..self.drives.len())
+            .filter(|&j| self.drive_shown(j) != (j == i))
+            .map(|j| self.drives[j].0)
+            .collect();
+        self.draft.dashboard.drives = crate::config::normalize_drives(shown);
     }
 
     /// いまのボタンの形の1列の幅。
@@ -1017,6 +1089,8 @@ impl SettingsDialog {
             }
             T::Bold => self.draft.item_button.bold_text = !self.draft.item_button.bold_text,
             T::Desktop => self.draft.desktop_double_click = !self.draft.desktop_double_click,
+            T::Dashboard => self.draft.dashboard.enabled = !self.draft.dashboard.enabled,
+            T::Drive(i) => self.toggle_drive(i),
             T::Browse | T::DropZone => self.browse_background(),
             T::Clear => {
                 self.draft.background_image.clear();
@@ -1170,6 +1244,11 @@ impl SettingsDialog {
             T::Shadow => ui::switch(gfx, r, d.window.shadow, st),
             T::Bold => ui::switch(gfx, r, d.item_button.bold_text, st),
             T::Desktop => ui::switch(gfx, r, d.desktop_double_click, st),
+            T::Dashboard => ui::switch(gfx, r, d.dashboard.enabled, st),
+            T::Drive(i) => {
+                let (letter, _) = self.drives[i];
+                ui::toggle(gfx, r, &format!("{letter}:"), self.drive_shown(i), st);
+            }
             _ if t.is_slider() => ui::slider(gfx, r, self.percent(t) as f32 / 100.0, st),
             T::BackdropKind(i) => {
                 let on = d.backdrop == [Backdrop::None, Backdrop::Wallpaper, Backdrop::Acrylic][i];
