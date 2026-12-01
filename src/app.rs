@@ -1,7 +1,7 @@
 //! メインウィンドウ。状態・レイアウト・描画・入力処理・アニメーション。
 //!
 //! 座標は特記しない限りクライアント領域の DIP。アイテムの位置は「コンテンツ座標」
-//! (1 ページ目のアイテム領域の左上原点。ページ p は横に p × ウィンドウ幅ずれた所に並ぶ) で持ち、
+//! (1 ページ目のアイテム領域の左上原点。複数ページの時はアイテムを横に長い 1 本の帯として並べる) で持ち、
 //! 描画時に表示中の横位置 (`view_x`) を引く。
 //! アニメーションは描画のたびに目標値へ指数的に近づけ、動いている間だけ次のフレームを要求する。
 
@@ -206,7 +206,12 @@ pub struct App {
     per_page: usize,
     pages: usize,
     page: usize,
-    /// 表示中の横位置 (コンテンツ座標) と目標 (= ページ × ウィンドウ幅)
+    /// 表示列数・1 列の幅・1 列の行数・帯全体の列数 (ページの位置を決める)
+    columns: usize,
+    column_w: f32,
+    rows: usize,
+    total_columns: usize,
+    /// 表示中の横位置 (コンテンツ座標) と目標 ([`App::page_x`])
     view_x: f32,
     view_target: f32,
     swipe: Option<Swipe>,
@@ -271,6 +276,10 @@ impl App {
             per_page: 1,
             pages: 1,
             page: 0,
+            columns: 1,
+            column_w: 0.0,
+            rows: 1,
+            total_columns: 0,
             view_x: 0.0,
             view_target: 0.0,
             swipe: None,
@@ -695,20 +704,25 @@ impl App {
             cell.row_h,
             cell.pad_y + cell.button_h,
         );
-        // 1 ページの件数が変わったら (リサイズなど)、表示中のページの先頭にあったアイテムを含むページへ
-        if per_page != self.per_page {
-            self.page = self.page * self.per_page / per_page;
-        }
+        let rows = (per_page / columns).max(1);
+        // 並びが変わったら (リサイズなど)、表示中の左端にあったアイテムが見えるページへ
+        let anchor = self.first_visible_index();
+        let regrid = (per_page, columns) != (self.per_page, self.columns);
         self.per_page = per_page;
         self.pages = pages;
-        self.page = self.page.min(pages - 1);
-        let cells = layout::page_cells(order.len(), per_page, columns);
+        self.columns = columns;
+        self.column_w = column_w;
+        self.rows = rows;
+        self.total_columns = layout::total_columns(order.len(), rows);
+        self.page = if regrid {
+            layout::page_of_column(anchor / rows, columns, pages)
+        } else {
+            self.page.min(pages - 1)
+        };
+        let cells = layout::strip_cells(order.len(), columns, rows, pages > 1);
         self.slots.clear();
-        for (&id, &(p, c, r)) in order.iter().zip(&cells) {
-            let (x, y) = (
-                p as f32 * self.width + c as f32 * column_w,
-                r as f32 * cell.row_h,
-            );
+        for (&id, &(c, r)) in order.iter().zip(&cells) {
+            let (x, y) = (c as f32 * column_w, r as f32 * cell.row_h);
             let target = (x + cell.pad_x, y + cell.pad_y);
             if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                 e.target = target;
@@ -720,7 +734,7 @@ impl App {
             self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
         }
         if self.swipe.as_ref().is_none_or(|s| !s.moved) {
-            self.view_target = self.page as f32 * self.width;
+            self.view_target = self.page_x(self.page);
         }
         if !animate {
             self.view_x = self.view_target;
@@ -734,13 +748,29 @@ impl App {
     /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
     fn go_page(&mut self, page: isize) {
         self.page = page.clamp(0, self.pages as isize - 1) as usize;
-        self.view_target = self.page as f32 * self.width;
+        self.view_target = self.page_x(self.page);
         self.invalidate();
+    }
+
+    /// `page` を表示する時の横位置 (コンテンツ座標)。最後のページは残りの列の分だけ進む。
+    fn page_x(&self, page: usize) -> f32 {
+        layout::page_offset(page, self.columns, self.total_columns) as f32 * self.column_w
+    }
+
+    /// 表示中のページの左上にあるアイテムの配列上の位置。
+    fn first_visible_index(&self) -> usize {
+        if self.pages <= 1 {
+            return 0;
+        }
+        layout::page_offset(self.page, self.columns, self.total_columns) * self.rows
     }
 
     /// `index` 番目のアイテムがあるページへ切り替える。
     fn go_page_of(&mut self, index: usize) {
-        self.go_page((index / self.per_page.max(1)) as isize);
+        if self.pages > 1 {
+            let column = index / self.rows.max(1);
+            self.go_page(layout::page_of_column(column, self.columns, self.pages) as isize);
+        }
     }
 
     /// ページ切替の帯の部品 (前へ・次へ・各ページの点)。点が収まらない時は点を省き、番号を描く。
@@ -1021,7 +1051,7 @@ impl App {
     // ───────────── スワイプ ─────────────
 
     fn update_swipe(&mut self, x: f32) {
-        let max = (self.pages - 1) as f32 * self.width;
+        let max = self.page_x(self.pages - 1);
         let Some(s) = &mut self.swipe else { return };
         let dx = x - s.start_x;
         if !s.moved && dx.abs() < DRAG_THRESHOLD {

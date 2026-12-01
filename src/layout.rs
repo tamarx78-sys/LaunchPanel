@@ -79,20 +79,36 @@ pub fn paginate(
     (per_page, item_count.div_ceil(per_page))
 }
 
-/// 配列上の位置から (ページ, 列, 行) を求める。各ページの中は [`cells`] と同じく
-/// 左列の上から下へ、次に右の列へ並べる。最後のページも列数は変えない (ボタンの大きさを保つ)。
-pub fn page_cells(
+/// 配列上の位置から (列, 行) を求める。1 ページに収まる時は [`cells`] と同じ (各列の件数を均等にする)。
+/// 複数ページの時は全アイテムを 1 本の帯として、各列を `rows` 行まで上から埋めてから右の列へ進む
+/// (どのページも列数・ボタンの大きさは同じ)。
+pub fn strip_cells(
     item_count: usize,
-    per_page: usize,
     columns: usize,
-) -> Vec<(usize, usize, usize)> {
-    let per_page = per_page.max(1);
-    (0..item_count.div_ceil(per_page))
-        .flat_map(|p| {
-            let n = per_page.min(item_count - p * per_page);
-            cells(n, columns).into_iter().map(move |(c, r)| (p, c, r))
-        })
-        .collect()
+    rows: usize,
+    paged: bool,
+) -> Vec<(usize, usize)> {
+    if !paged {
+        return cells(item_count, columns);
+    }
+    let rows = rows.max(1);
+    (0..item_count).map(|i| (i / rows, i % rows)).collect()
+}
+
+/// 帯全体の列数。
+pub fn total_columns(item_count: usize, rows: usize) -> usize {
+    item_count.div_ceil(rows.max(1))
+}
+
+/// `page` を表示する時の左端の列。ページは表示列数ずつ進むが、最後のページは
+/// 帯の右端が表示の右端に揃う所までしか進めない (残りの列の分だけ動く)。
+pub fn page_offset(page: usize, columns: usize, total_columns: usize) -> usize {
+    (page * columns).min(total_columns.saturating_sub(columns))
+}
+
+/// 左端が `column` 列目を含むページ (その列が見える最初のページ)。
+pub fn page_of_column(column: usize, columns: usize, pages: usize) -> usize {
+    (column / columns.max(1)).min(pages.saturating_sub(1))
 }
 
 /// 正方形ボタンの中身の配置 (ボタン左上からの相対座標、DIP)。
@@ -187,15 +203,27 @@ mod tests {
     }
 
     #[test]
-    fn page_cells_keep_columns() {
-        // 1 ページ 4 件 (2 列 × 2 行)、5 件目は次のページの左上
+    fn strip_fills_columns_then_scrolls_by_remainder() {
+        // 1 ページに収まる時は従来どおり各列を均等に
+        assert_eq!(strip_cells(5, 3, 4, false), cells(5, 3));
+        // 31 件・4 行・表示 6 列: 列を上から埋め、7 列目に 4 件、8 列目に 3 件
+        let c = strip_cells(31, 6, 4, true);
+        assert_eq!(c[0..5], [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)]);
         assert_eq!(
-            page_cells(5, 4, 2),
-            vec![(0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0)]
+            c[24..],
+            [(6, 0), (6, 1), (6, 2), (6, 3), (7, 0), (7, 1), (7, 2)]
         );
-        // 最後のページの件数が少なくても列数は同じで、各ページ内は縦方向に並べる
-        assert_eq!(page_cells(7, 4, 2)[4..], [(1, 0, 0), (1, 0, 1), (1, 1, 0)]);
-        assert!(page_cells(0, 4, 2).is_empty());
+        let total = total_columns(31, 4);
+        assert_eq!(total, 8);
+        // 2 ページ目は 6 列ではなく、残りの 2 列分だけ右へ
+        assert_eq!(page_offset(0, 6, total), 0);
+        assert_eq!(page_offset(1, 6, total), 2);
+        // 3 ページ以上でも、途中は表示列数ずつ、最後だけ残りの分
+        assert_eq!(page_offset(1, 6, 15), 6);
+        assert_eq!(page_offset(2, 6, 15), 9);
+        assert_eq!(page_of_column(7, 6, 2), 1);
+        assert_eq!(page_of_column(3, 6, 2), 0);
+        assert_eq!(page_of_column(99, 6, 2), 1);
     }
 
     #[test]
