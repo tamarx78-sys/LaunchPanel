@@ -747,6 +747,11 @@ impl App {
 
     /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
     fn go_page(&mut self, page: isize) {
+        if (self.view_target - self.view_x).abs() <= 0.3 && !self.animate_moves {
+            // 止まっていた所から動き始める。前回の描画からの経過時間で 1 フレーム目が
+            // 大きく跳ばないよう、時刻を取り直す
+            self.last_frame = Instant::now();
+        }
         self.page = page.clamp(0, self.pages as isize - 1) as usize;
         self.view_target = self.page_x(self.page);
         self.invalidate();
@@ -1801,11 +1806,14 @@ impl App {
         let point = || window::point(self.hwnd, lparam);
         match msg {
             WM_PAINT => {
-                self.paint();
-                // SAFETY: 描画済みとして領域を確定する
+                // 先に領域を確定してから描く。アニメーション中は描画の中で次のフレームを
+                // 要求する (InvalidateRect) ので、描いた後に確定するとその要求まで消えてしまい、
+                // マウスを動かすまでアニメーションが止まる
+                // SAFETY: 自分のウィンドウの更新領域の確定
                 unsafe {
                     let _ = ValidateRect(Some(self.hwnd), None);
                 }
+                self.paint();
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_SIZE => {
