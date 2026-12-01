@@ -323,6 +323,97 @@ fn item_button_terminal(
     );
 }
 
+/// 正方形のアイテムボタン (上部中央にアイコン、下部中央に最大 2 行の名前)。
+/// 色・強調の決まりは横長の [`item_button`] と同じで、配置だけが違う。
+#[allow(clippy::too_many_arguments)]
+pub fn item_tile(
+    gfx: &Gfx,
+    r: Rect,
+    name: &str,
+    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    s: &crate::config::ItemButtonSettings,
+    color: usize,
+    hovered: bool,
+    opacity: f32,
+) {
+    let p = pal();
+    let parts = crate::layout::tile_parts(r.w, r.h);
+    let terminal = p.style == Style::Terminal;
+    let fade = |c: Color| c.with_alpha(c.3 * opacity);
+    let text_color = if terminal {
+        fade(if hovered { p.on_accent } else { p.text })
+    } else {
+        let tc = s.text_color;
+        Color::rgba(tc.0, tc.1, tc.2, 255).with_alpha(opacity)
+    };
+
+    // 地
+    if terminal {
+        if hovered {
+            gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
+        } else {
+            gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
+            gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
+        }
+        gfx.stroke_round(
+            r,
+            0.0,
+            fade(if hovered { p.accent_hover } else { p.border }),
+            1.0,
+        );
+        // グループの色は上端の帯で示す
+        if (1..crate::config::BUTTON_COLORS).contains(&color) {
+            let g = s.color(color);
+            gfx.fill_rect(
+                Rect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), 4.0),
+                fade(Color::rgba(g.0, g.1, g.2, 255)),
+            );
+        }
+    } else {
+        let bg = s.color(color);
+        gfx.fill_round(
+            r,
+            6.0,
+            Color::rgba(bg.0, bg.1, bg.2, 255).with_alpha(s.background_alpha() * opacity),
+        );
+    }
+
+    // アイコン
+    if let Some(b) = icon {
+        let (ix, iy, size) = parts.icon;
+        let ir = Rect::new(r.x + ix, r.y + iy, size, size);
+        if terminal && hovered {
+            // 反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く
+            gfx.fill_rect(ir.inset(-2.0, -2.0), fade(p.on_accent));
+        }
+        gfx.bitmap(b, ir, opacity);
+    }
+
+    // 名前
+    let (lx, ly, lw, lh) = parts.label;
+    gfx.tile_text(
+        name,
+        Rect::new(r.x + lx, r.y + ly, lw, lh),
+        text_color,
+        if s.bold_text {
+            TextStyle::TileBold
+        } else {
+            TextStyle::Tile
+        },
+        parts.font_size,
+        parts.line_height,
+    );
+
+    if hovered && !terminal {
+        gfx.fill_round(
+            r,
+            6.0,
+            Color::rgba(0xFF, 0xFF, 0xFF, 0x24).with_alpha(0x24 as f32 / 255.0 * opacity),
+        );
+        gfx.stroke_round(r, 6.0, p.accent_hover.with_alpha(opacity), 2.0);
+    }
+}
+
 /// メインウィンドウの上部・下部の小さな表示とボタンの地。
 pub fn pill(gfx: &Gfx, r: Rect, hovered: bool) {
     let p = pal();

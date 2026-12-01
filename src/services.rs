@@ -124,14 +124,14 @@ pub fn launch(hwnd: HWND, path: &str) -> bool {
 
 /// アイコンの抽出は重いので専用 STA スレッドで1件ずつ行い、完了を UI スレッドへ通知する。
 pub struct IconLoader {
-    requests: Sender<(u64, String)>,
+    requests: Sender<(u64, String, i32)>,
     results: Receiver<(u64, Option<Pixels>)>,
 }
 
 impl IconLoader {
-    /// 完了するたびに `message` を `hwnd` へ送る。`size` は取得する画素サイズ。
-    pub fn new(hwnd: HWND, message: u32, size: i32) -> Self {
-        let (req_tx, req_rx) = channel::<(u64, String)>();
+    /// 完了するたびに `message` を `hwnd` へ送る。
+    pub fn new(hwnd: HWND, message: u32) -> Self {
+        let (req_tx, req_rx) = channel::<(u64, String, i32)>();
         let (res_tx, res_rx) = channel();
         let hwnd = hwnd.0 as isize;
         std::thread::Builder::new()
@@ -141,7 +141,7 @@ impl IconLoader {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
-                for (id, path) in req_rx {
+                for (id, path, size) in req_rx {
                     let pixels = icon::load(&path, size);
                     if res_tx.send((id, pixels)).is_err() {
                         break;
@@ -160,8 +160,9 @@ impl IconLoader {
         }
     }
 
-    pub fn request(&self, id: u64, path: &str) {
-        let _ = self.requests.send((id, path.to_owned()));
+    /// `size` は取得する画素サイズ。
+    pub fn request(&self, id: u64, path: &str, size: i32) {
+        let _ = self.requests.send((id, path.to_owned(), size));
     }
 
     /// 完了した結果を取り出す。

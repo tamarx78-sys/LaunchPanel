@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 pub const DEFAULT_COLUMN_WIDTH: f64 = 280.0;
 pub const MIN_COLUMN_WIDTH: f64 = 200.0;
 pub const MAX_COLUMN_WIDTH: f64 = 600.0;
+/// 正方形ボタン表示の1列の幅 (既定・下限・上限)。ボタンの高さは列幅に揃う
+pub const DEFAULT_SQUARE_WIDTH: f64 = 96.0;
+pub const MIN_SQUARE_WIDTH: f64 = 78.0;
+pub const MAX_SQUARE_WIDTH: f64 = 240.0;
 pub const DEFAULT_HEIGHT: f64 = 600.0;
 pub const MIN_INNER_SIZE: f64 = 200.0;
 pub const DEFAULT_SHADOW_OPACITY: i32 = 40;
@@ -28,10 +32,48 @@ pub const DEFAULT_GROUP_COLORS: [Rgb; BUTTON_COLORS - 1] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+/// アイテムボタンの形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ButtonShape {
+    /// 従来の横長 (左にアイコン、右に名前)
+    #[default]
+    Wide,
+    /// 正方形 (上にアイコン、下に名前)
+    Square,
+}
+
+impl ButtonShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Square => "square",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "wide" => Some(Self::Wide),
+            "square" => Some(Self::Square),
+            _ => None,
+        }
+    }
+
+    /// 1列の幅の設定範囲。
+    pub fn column_width_range(self) -> (f64, f64) {
+        match self {
+            Self::Wide => (MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH),
+            Self::Square => (MIN_SQUARE_WIDTH, MAX_SQUARE_WIDTH),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSettings {
-    /// 1列の基準幅 (実ウィンドウ幅ではない)
+    /// 横長ボタンの1列の基準幅 (実ウィンドウ幅ではない)
     pub width: f64,
+    pub button_shape: ButtonShape,
+    /// 正方形ボタンの1列の基準幅。横長とは別に覚える (形を切り替えても互いの値を保つ)
+    pub square_width: f64,
     /// 実ウィンドウの内側幅・高さ (DIP)。未保存なら None
     pub inner_width: Option<f64>,
     pub inner_height: Option<f64>,
@@ -43,6 +85,8 @@ impl Default for WindowSettings {
     fn default() -> Self {
         Self {
             width: DEFAULT_COLUMN_WIDTH,
+            button_shape: ButtonShape::Wide,
+            square_width: DEFAULT_SQUARE_WIDTH,
             inner_width: None,
             inner_height: None,
             shadow: true,
@@ -52,9 +96,28 @@ impl Default for WindowSettings {
 }
 
 impl WindowSettings {
+    /// いまのボタンの形の1列の基準幅。レイアウトとスナップはこの値を使う。
+    pub fn column_width(&self) -> f64 {
+        match self.button_shape {
+            ButtonShape::Wide => self.width,
+            ButtonShape::Square => self.square_width,
+        }
+    }
+
+    /// いまのボタンの形の1列の基準幅を、その形の範囲へ補正して変える。
+    pub fn set_column_width(&mut self, value: f64) {
+        let (min, max) = self.button_shape.column_width_range();
+        let value = value.clamp(min, max);
+        match self.button_shape {
+            ButtonShape::Wide => self.width = value,
+            ButtonShape::Square => self.square_width = value,
+        }
+    }
+
     /// 起動時に使う内側幅。未保存の旧設定では列幅。
     pub fn effective_inner_width(&self) -> f64 {
-        self.inner_width.unwrap_or(self.width.max(MIN_INNER_SIZE))
+        self.inner_width
+            .unwrap_or(self.column_width().max(MIN_INNER_SIZE))
     }
 
     /// 起動時に使う内側高さ。未保存の旧設定では 600。
@@ -241,6 +304,12 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
         if let Some(width) = number(w.get("width")) {
             s.window.width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
         }
+        s.window.button_shape = string(w.get("button_shape"))
+            .and_then(ButtonShape::parse)
+            .unwrap_or_default();
+        if let Some(width) = number(w.get("square_width")) {
+            s.window.square_width = width.clamp(MIN_SQUARE_WIDTH, MAX_SQUARE_WIDTH);
+        }
         s.window.inner_width = number(w.get("inner_width")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.inner_height = number(w.get("inner_height")).map(|v| v.max(MIN_INNER_SIZE));
         s.window.shadow = boolean(w.get("shadow")).unwrap_or(true);
@@ -354,6 +423,8 @@ pub fn serialize(config: &Config) -> String {
     let s = &config.settings;
     let mut window = Map::new();
     window.insert("width".into(), json!(s.window.width));
+    window.insert("button_shape".into(), json!(s.window.button_shape.as_str()));
+    window.insert("square_width".into(), json!(s.window.square_width));
     if let Some(w) = s.window.inner_width {
         window.insert("inner_width".into(), json!(w));
     }
@@ -499,6 +570,8 @@ mod tests {
         let mut c = Config::default();
         c.settings.window = WindowSettings {
             width: 300.0,
+            button_shape: ButtonShape::Square,
+            square_width: 120.0,
             inner_width: Some(600.0),
             inner_height: Some(450.0),
             shadow: false,
@@ -550,6 +623,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.settings.window.width, 250.0);
+        assert_eq!(c.settings.window.button_shape, ButtonShape::Wide);
+        assert_eq!(c.settings.window.square_width, DEFAULT_SQUARE_WIDTH);
+        assert_eq!(c.settings.window.column_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_width(), 250.0);
         assert_eq!(c.settings.window.effective_inner_height(), 600.0);
         assert!(c.settings.window.shadow);
@@ -661,6 +737,34 @@ mod tests {
                 .width,
             200.0
         );
+    }
+
+    #[test]
+    fn button_shape_and_square_width() {
+        let window = |json: &str| parse(json).unwrap().0.settings.window;
+        let w = window(r#"{"settings":{"window":{"button_shape":"square","square_width":10}}}"#);
+        assert_eq!(w.button_shape, ButtonShape::Square);
+        assert_eq!(w.square_width, MIN_SQUARE_WIDTH);
+        assert_eq!(w.column_width(), MIN_SQUARE_WIDTH);
+        let w = window(r#"{"settings":{"window":{"button_shape":"hex","square_width":9999}}}"#);
+        assert_eq!(w.button_shape, ButtonShape::Wide);
+        assert_eq!(w.square_width, MAX_SQUARE_WIDTH);
+        assert_eq!(w.column_width(), DEFAULT_COLUMN_WIDTH);
+
+        // 形ごとの範囲で補正し、もう一方の形の値は変えない
+        let mut w = WindowSettings::default();
+        w.set_column_width(50.0);
+        assert_eq!(
+            (w.width, w.square_width),
+            (MIN_COLUMN_WIDTH, DEFAULT_SQUARE_WIDTH)
+        );
+        w.button_shape = ButtonShape::Square;
+        w.set_column_width(50.0);
+        assert_eq!(
+            (w.width, w.square_width),
+            (MIN_COLUMN_WIDTH, MIN_SQUARE_WIDTH)
+        );
+        assert_eq!(w.effective_inner_width(), MIN_INNER_SIZE);
     }
 
     #[test]

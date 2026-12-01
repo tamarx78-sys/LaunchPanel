@@ -23,7 +23,9 @@ use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use crate::config::{BUTTON_COLORS, Config, Item, MIN_INNER_SIZE, Rgb, Settings, Store};
+use crate::config::{
+    BUTTON_COLORS, ButtonShape, Config, Item, MIN_INNER_SIZE, Rgb, Settings, Store,
+};
 use crate::platform::icon::Pixels;
 use crate::platform::shell::{self, ShellEvent};
 use crate::platform::wide::to_wide;
@@ -55,6 +57,8 @@ const PAD: f32 = 6.0;
 const BUTTON_H: f32 = 36.0;
 const ROW_H: f32 = BUTTON_H + 4.0;
 const ICON: f32 = 20.0;
+/// 正方形ボタンの周りの余白 (ボタンどうしの間隔はこの 2 倍)
+const TILE_PAD: f32 = 4.0;
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 28.0;
 const DRAG_THRESHOLD: f32 = 6.0;
@@ -110,6 +114,42 @@ struct Drag {
     grab: (f32, f32),
 }
 
+/// 1 マスの寸法 (ボタンの形と列幅で決まる)。
+#[derive(Clone, Copy)]
+struct Cell {
+    /// マスの左上からボタンの左上まで
+    pad_x: f32,
+    pad_y: f32,
+    button_h: f32,
+    row_h: f32,
+}
+
+impl Cell {
+    /// 横長ボタン (従来の寸法)
+    const WIDE: Self = Self {
+        pad_x: PAD,
+        pad_y: 0.0,
+        button_h: BUTTON_H,
+        row_h: ROW_H,
+    };
+
+    /// 列幅 `column_w` に対するマスの寸法。正方形はボタンの高さを幅に揃える。
+    fn of(shape: ButtonShape, column_w: f32) -> Self {
+        match shape {
+            ButtonShape::Wide => Self::WIDE,
+            ButtonShape::Square => {
+                let side = (column_w - TILE_PAD * 2.0).max(1.0);
+                Self {
+                    pad_x: TILE_PAD,
+                    pad_y: TILE_PAD,
+                    button_h: side,
+                    row_h: side + TILE_PAD * 2.0,
+                }
+            }
+        }
+    }
+}
+
 struct ResizeOp {
     dir: u8,
     cursor: POINT,
@@ -133,6 +173,7 @@ pub struct App {
     width: f32,
     height: f32,
     slots: Vec<(u64, Rect)>,
+    cell: Cell,
     content_height: f32,
     scroll: f32,
     scroll_target: f32,
@@ -161,18 +202,18 @@ pub struct App {
     topmost: bool,
     exiting: bool,
     footer: Option<String>,
+    /// アイコンを取得している画素サイズ (ボタンの形と DPI で決まる)
+    icon_px: i32,
 }
 
 impl App {
     pub fn new(hwnd: HWND, store: Store, config: Config) -> windows::core::Result<Box<Self>> {
         let gfx = Gfx::new()?;
-        // SAFETY: 有効なウィンドウ
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let icon_px = ((ICON * dpi as f32 / 96.0).ceil() as i32).max(32);
-        let icons = IconLoader::new(hwnd, WM_APP_ICON, icon_px);
+        let icon_px = icon_px_for(hwnd, config.settings.window.button_shape);
+        let icons = IconLoader::new(hwnd, WM_APP_ICON);
         // 取得失敗時のアイコンは LaunchPanel 自身のアイコン
         if let Ok(exe) = std::env::current_exe() {
-            icons.request(FALLBACK_ICON_ID, &exe.to_string_lossy());
+            icons.request(FALLBACK_ICON_ID, &exe.to_string_lossy(), icon_px);
         }
         let mut app = Box::new(Self {
             hwnd,
@@ -189,6 +230,7 @@ impl App {
             width: 0.0,
             height: 0.0,
             slots: Vec::new(),
+            cell: Cell::WIDE,
             content_height: 0.0,
             scroll: 0.0,
             scroll_target: 0.0,
@@ -210,6 +252,7 @@ impl App {
             topmost: false,
             exiting: false,
             footer: None,
+            icon_px,
         });
         for item in config.items {
             app.push_entry(item);
@@ -220,7 +263,7 @@ impl App {
     fn push_entry(&mut self, item: Item) {
         let id = self.next_id;
         self.next_id += 1;
-        self.icons.request(id, &item.path);
+        self.icons.request(id, &item.path, self.icon_px);
         self.entries.push(Entry {
             id,
             item,
@@ -548,7 +591,7 @@ impl App {
     fn column_count(&self) -> usize {
         layout::column_count(
             self.width as f64,
-            self.settings.window.width,
+            self.settings.window.column_width(),
             self.entries.len(),
         )
     }
@@ -565,25 +608,25 @@ impl App {
         };
         let columns = self.column_count();
         let column_w = self.width / columns as f32;
+        let cell = Cell::of(self.settings.window.button_shape, column_w);
+        self.cell = cell;
         let cells = layout::cells(order.len(), columns);
         self.slots.clear();
         let mut rows = 0;
         for (&id, &(c, r)) in order.iter().zip(&cells) {
-            let target = (c as f32 * column_w + PAD, r as f32 * ROW_H);
+            let (x, y) = (c as f32 * column_w, r as f32 * cell.row_h);
+            let target = (x + cell.pad_x, y + cell.pad_y);
             if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                 e.target = target;
-                e.width = (column_w - PAD * 2.0).max(0.0);
+                e.width = (column_w - cell.pad_x * 2.0).max(0.0);
                 if !animate {
                     e.pos = target;
                 }
             }
-            self.slots.push((
-                id,
-                Rect::new(c as f32 * column_w, r as f32 * ROW_H, column_w, ROW_H),
-            ));
+            self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
             rows = rows.max(r + 1);
         }
-        self.content_height = rows as f32 * ROW_H;
+        self.content_height = rows as f32 * cell.row_h;
         self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll());
         if !animate {
             self.scroll = self.scroll.clamp(0.0, self.max_scroll());
@@ -643,7 +686,7 @@ impl App {
         if self.item_area().contains(x, y) {
             let (cx, cy) = (x, y - TOP_BAR + self.scroll);
             for e in &self.entries {
-                if Rect::new(e.target.0, e.target.1, e.width, BUTTON_H).contains(cx, cy) {
+                if Rect::new(e.target.0, e.target.1, e.width, self.cell.button_h).contains(cx, cy) {
                     return Hit::Item(e.id);
                 }
             }
@@ -788,8 +831,8 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: i16) {
-        self.scroll_target =
-            (self.scroll_target - delta as f32 / 120.0 * ROW_H * 1.5).clamp(0.0, self.max_scroll());
+        self.scroll_target = (self.scroll_target - delta as f32 / 120.0 * self.cell.row_h * 1.5)
+            .clamp(0.0, self.max_scroll());
         self.invalidate();
     }
 
@@ -1024,7 +1067,7 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let column = self.settings.window.width;
+        let column = self.settings.window.column_width();
         let columns = layout::column_count(w as f64 / scale, column, self.entries.len());
         let target_dip = layout::snapped_width(columns, column);
         let target_px = (target_dip * scale).round() as i32;
@@ -1081,7 +1124,7 @@ impl App {
             e.icon = None;
             e.icon_failed = false;
             e.bitmap = None;
-            self.icons.request(e.id, &e.item.path);
+            self.icons.request(e.id, &e.item.path, self.icon_px);
         }
         self.save();
         self.invalidate();
@@ -1120,14 +1163,29 @@ impl App {
     fn apply_settings(&mut self, new: Settings) {
         let old = std::mem::replace(&mut self.settings, new);
         let scale = self.scale() as f64;
-        if old.window.width != self.settings.window.width {
-            // 現在の列数を維持したまま、新しい列幅に合わせてウィンドウ幅を変える
-            let width = layout::width_for_column_width_change(
-                self.width as f64,
-                old.window.width,
-                self.settings.window.width,
-                self.entries.len(),
-            );
+        let (old_column, new_column) = (
+            old.window.column_width(),
+            self.settings.window.column_width(),
+        );
+        let shape_changed = old.window.button_shape != self.settings.window.button_shape;
+        if shape_changed || old_column != new_column {
+            let width = if shape_changed {
+                // ボタンの形を変えた時は、ウィンドウ幅をなるべく保って新しい列幅でスナップする
+                // (横長と正方形では列幅が大きく違うので、列数を保つとウィンドウが大きく伸縮する)
+                let n = self.entries.len();
+                layout::snapped_width(
+                    layout::column_count(self.width as f64, new_column, n),
+                    new_column,
+                )
+            } else {
+                // 現在の列数を維持したまま、新しい列幅に合わせてウィンドウ幅を変える
+                layout::width_for_column_width_change(
+                    self.width as f64,
+                    old_column,
+                    new_column,
+                    self.entries.len(),
+                )
+            };
             self.settings.window.inner_width = Some(width);
             self.settings
                 .window
@@ -1152,6 +1210,9 @@ impl App {
         self.preview_look = None;
         self.apply_look();
         self.apply_shadow();
+        if shape_changed {
+            self.reload_icons();
+        }
         if old.desktop_double_click != self.settings.desktop_double_click {
             if self.settings.desktop_double_click {
                 if !desktop::start(on_desktop_double_click) {
@@ -1184,6 +1245,22 @@ impl App {
         self.footer = Some(message.to_owned());
         self.set_timer(TIMER_FOOTER, 4000);
         self.invalidate();
+    }
+
+    /// ボタンの形に合う大きさでアイコンを取り直す。届くまでは今のアイコンを拡大縮小して使う。
+    fn reload_icons(&mut self) {
+        let px = icon_px_for(self.hwnd, self.settings.window.button_shape);
+        if px == self.icon_px {
+            return;
+        }
+        self.icon_px = px;
+        if let Ok(exe) = std::env::current_exe() {
+            self.icons
+                .request(FALLBACK_ICON_ID, &exe.to_string_lossy(), px);
+        }
+        for e in &self.entries {
+            self.icons.request(e.id, &e.item.path, px);
+        }
     }
 
     fn on_icons(&mut self) {
@@ -1289,7 +1366,12 @@ impl App {
         gfx.push_clip(area);
         let dragging = self.drag.as_ref().map(|d| d.id);
         for e in &self.entries {
-            let r = Rect::new(e.pos.0, area.y + e.pos.1 - self.scroll, e.width, BUTTON_H);
+            let r = Rect::new(
+                e.pos.0,
+                area.y + e.pos.1 - self.scroll,
+                e.width,
+                self.cell.button_h,
+            );
             if r.y + r.h < area.y || r.y > area.y + area.h {
                 continue;
             }
@@ -1325,7 +1407,7 @@ impl App {
                 d.pointer.0 - d.grab.0,
                 d.pointer.1 - d.grab.1,
                 e.width,
-                BUTTON_H,
+                self.cell.button_h,
             );
             self.draw_button(e, r, true, 0.92);
         }
@@ -1348,7 +1430,11 @@ impl App {
             } else {
                 None
             });
-        crate::ui::item_button(
+        let draw = match self.settings.window.button_shape {
+            ButtonShape::Wide => crate::ui::item_button,
+            ButtonShape::Square => crate::ui::item_tile,
+        };
+        draw(
             &self.gfx,
             r,
             &e.item.name,
@@ -1602,6 +1688,16 @@ fn menu_swatch(c: Rgb, size: i32) -> Option<HBITMAP> {
             }
         }
         Some(bitmap)
+    }
+}
+
+/// アイコンを取得する画素サイズ。横長は従来どおり、正方形は大きく描くので大きめに取る。
+fn icon_px_for(hwnd: HWND, shape: ButtonShape) -> i32 {
+    // SAFETY: 有効なウィンドウ
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    match shape {
+        ButtonShape::Wide => ((ICON * dpi).ceil() as i32).max(32),
+        ButtonShape::Square => ((layout::TILE_ICON_MAX * dpi).ceil() as i32).max(48),
     }
 }
 

@@ -104,6 +104,9 @@ pub enum TextStyle {
     Value,
     /// 補足説明 (左寄せ・上揃え・折り返し)
     Caption,
+    /// 正方形ボタンの名前 (中央寄せ・上揃え・折り返し・末尾省略)。大きさは [`Gfx::tile_text`] で指定する
+    Tile,
+    TileBold,
 }
 
 /// 作った時のレンダーターゲットの世代とスキンを表す値付きのビットマップ ([`Gfx::refresh_bitmap`] で更新する)。
@@ -119,6 +122,8 @@ struct Fonts {
     label: IDWriteTextFormat,
     value: IDWriteTextFormat,
     caption: IDWriteTextFormat,
+    tile: IDWriteTextFormat,
+    tile_bold: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -145,9 +150,23 @@ impl Fonts {
                 label: text_format(dwrite, ui, normal, 13.0, left, false)?,
                 value: text_format(dwrite, ui, normal, 13.0, center, false)?,
                 caption: text_format(dwrite, ui, normal, 12.0, left, true)?,
+                tile: text_format(dwrite, ui, normal, 12.0, center, true)?,
+                tile_bold: text_format(dwrite, ui, bold, 12.0, center, true)?,
                 family,
             };
-            for t in [&f.item, &f.item_bold, &f.label, &f.value, &f.small] {
+            // 正方形ボタンの名前は文字単位でも折り返す (長い英単語が枠からはみ出さないように)
+            for t in [&f.tile, &f.tile_bold] {
+                t.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+            }
+            for t in [
+                &f.item,
+                &f.item_bold,
+                &f.label,
+                &f.value,
+                &f.small,
+                &f.tile,
+                &f.tile_bold,
+            ] {
                 let sign = dwrite.CreateEllipsisTrimmingSign(t)?;
                 t.SetTrimming(
                     &DWRITE_TRIMMING {
@@ -242,6 +261,8 @@ impl Gfx {
             TextStyle::Label => &self.fonts.label,
             TextStyle::Value => &self.fonts.value,
             TextStyle::Caption => &self.fonts.caption,
+            TextStyle::Tile => &self.fonts.tile,
+            TextStyle::TileBold => &self.fonts.tile_bold,
         }
     }
 
@@ -393,6 +414,49 @@ impl Gfx {
                     DWRITE_MEASURING_MODE_NATURAL,
                 )
             };
+        }
+    }
+
+    /// 文字の大きさと行の高さを指定して描く (正方形ボタンの名前用)。`r` からはみ出す行は描かず、
+    /// 最後に収まる行の末尾を省略記号にする。
+    pub fn tile_text(
+        &self,
+        s: &str,
+        r: Rect,
+        color: Color,
+        style: TextStyle,
+        size: f32,
+        line_height: f32,
+    ) {
+        let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
+            return;
+        };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        unsafe {
+            let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
+            else {
+                return;
+            };
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            let _ = layout.SetFontSize(size, all);
+            // 行の高さを固定して、字体によらず決まった行数が収まるようにする
+            let _ = layout.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                line_height,
+                line_height * 0.8,
+            );
+            t.DrawTextLayout(
+                windows_numerics::Vector2 { X: r.x, Y: r.y },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
     }
 

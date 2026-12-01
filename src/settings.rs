@@ -23,9 +23,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::appearance::Look;
 use crate::color::{self, Hsv};
-use crate::config::{
-    BUTTON_COLORS, Backdrop, ItemButtonSettings, MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH, Rgb, Settings,
-};
+use crate::config::{BUTTON_COLORS, Backdrop, ButtonShape, ItemButtonSettings, Rgb, Settings};
 use crate::dialog::{self, Dialog};
 use crate::platform::icon::Pixels;
 use crate::platform::shadow;
@@ -45,6 +43,8 @@ const CTRL_H: f32 = 30.0;
 const FOOTER: f32 = 60.0;
 const PICKER_W: f32 = 268.0;
 const SV_H: f32 = 150.0;
+/// 「ボタンの形」の選択肢の並び (`T::Shape` の番号)
+const SHAPES: [ButtonShape; 2] = [ButtonShape::Wide, ButtonShape::Square];
 
 thread_local! {
     static RESULT: RefCell<Option<Settings>> = const { RefCell::new(None) };
@@ -101,6 +101,8 @@ enum T {
     Browse,
     Clear,
     BackdropKind(usize),
+    /// ボタンの形 (0 = 横長、1 = 正方形)
+    Shape(usize),
     Blur,
     Tint,
     /// ボタンの背景色 (0 = 標準、1～5 = グループの色)
@@ -296,6 +298,22 @@ impl SettingsDialog {
 
         // 1. ウィンドウ
         heading(&mut l, &mut y, "ウィンドウ");
+        l.texts.push((
+            "ボタンの形".into(),
+            Rect::new(MARGIN, y, cw, ROW),
+            ui::pal().text,
+            TextStyle::Label,
+        ));
+        let mut x = right;
+        for (i, w) in [76.0, 76.0].into_iter().enumerate().rev() {
+            x -= w;
+            l.controls.push((
+                T::Shape(i),
+                Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
+            ));
+            x -= 6.0;
+        }
+        y += ROW;
         row(&mut l, &mut y, "1列の幅", T::ColumnWidth, 160.0, CTRL_H);
         row(
             &mut l,
@@ -315,7 +333,11 @@ impl SettingsDialog {
         caption(
             &mut l,
             &mut y,
-            "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
+            &format!(
+                "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {}～{}px。正方形ではボタンの高さも列幅に揃います)。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
+                self.draft.window.button_shape.column_width_range().0,
+                self.draft.window.button_shape.column_width_range().1,
+            ),
             ui::pal().muted,
         );
         y += 12.0;
@@ -431,9 +453,14 @@ impl SettingsDialog {
             TextStyle::Caption,
         ));
         y += 24.0;
+        // 正方形はボタンが高いので、プレビューの枠も高くする
+        let preview_h = match self.draft.window.button_shape {
+            ButtonShape::Wide => 76.0,
+            ButtonShape::Square => 116.0,
+        };
         l.controls
-            .push((T::Preview, Rect::new(MARGIN, y, cw, 76.0)));
-        y += 86.0;
+            .push((T::Preview, Rect::new(MARGIN, y, cw, preview_h)));
+        y += preview_h + 10.0;
         l.controls
             .push((T::Reset, Rect::new(MARGIN, y, 150.0, CTRL_H)));
         y += CTRL_H + 22.0;
@@ -665,12 +692,13 @@ impl SettingsDialog {
         }
     }
 
+    /// いまのボタンの形の1列の幅。
     fn column_width(&self) -> i32 {
-        self.draft.window.width.round() as i32
+        self.draft.window.column_width().round() as i32
     }
 
     fn set_column_width(&mut self, value: i32) {
-        self.draft.window.width = (value as f64).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        self.draft.window.set_column_width(value as f64);
     }
 
     /// 背景画像を設定する。寸法が上限以上・読めない画像は受け付けず、理由を表示する。
@@ -981,6 +1009,7 @@ impl SettingsDialog {
                 self.draft.backdrop = [Backdrop::None, Backdrop::Wallpaper, Backdrop::Acrylic][i];
                 self.preview_look();
             }
+            T::Shape(i) => self.draft.window.button_shape = SHAPES[i],
             T::ButtonColor(i) => self.open_picker(
                 ColorTarget::Button(i),
                 anchor.unwrap_or(Rect::new(x, y, 0.0, 0.0)),
@@ -1127,6 +1156,10 @@ impl SettingsDialog {
                 let on = d.backdrop == [Backdrop::None, Backdrop::Wallpaper, Backdrop::Acrylic][i];
                 ui::toggle(gfx, r, ["なし", "壁紙ぼかし", "アクリル"][i], on, st);
             }
+            T::Shape(i) => {
+                let on = d.window.button_shape == SHAPES[i];
+                ui::toggle(gfx, r, ["横長", "正方形"][i], on, st);
+            }
             T::Browse => ui::button(gfx, r, "参照...", false, st),
             T::Clear => ui::button(gfx, r, "クリア", false, st),
             T::Reset => ui::button(gfx, r, "デフォルトに戻す", false, st),
@@ -1217,12 +1250,19 @@ impl SettingsDialog {
         {
             gfx.bitmap_cover(b, r);
         }
-        let button = Rect::new(
-            r.x + 16.0,
-            r.y + (r.h - 36.0) / 2.0,
-            (r.w - 32.0).min(280.0),
-            36.0,
-        );
+        let square = self.draft.window.button_shape == ButtonShape::Square;
+        let button = if square {
+            // 本体と同じ大きさ (1列の幅から周りの余白を除いた一辺) で見せる
+            let side = ((self.draft.window.square_width as f32) - 8.0).min(r.h - 16.0);
+            Rect::new(r.x + 16.0, r.y + (r.h - side) / 2.0, side, side)
+        } else {
+            Rect::new(
+                r.x + 16.0,
+                r.y + (r.h - 36.0) / 2.0,
+                (r.w - 32.0).min(280.0),
+                36.0,
+            )
+        };
         let hovered =
             self.hover == Some(T::Preview) && button.contains_point(window::cursor(self.hwnd));
         // ボタンの色を選んでいる間は、その色で見せる
@@ -1230,7 +1270,12 @@ impl SettingsDialog {
             Some(ColorTarget::Button(i)) => i,
             _ => 0,
         };
-        ui::item_button(
+        let draw = if square {
+            ui::item_tile
+        } else {
+            ui::item_button
+        };
+        draw(
             gfx,
             button,
             &format!("プレビュー ({})", crate::app::color_label(color)),

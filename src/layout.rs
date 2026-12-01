@@ -49,6 +49,46 @@ pub fn cells(item_count: usize, columns: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// 正方形ボタンの中身の配置 (ボタン左上からの相対座標、DIP)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileParts {
+    /// アイコンの左上と一辺
+    pub icon: (f32, f32, f32),
+    /// 名前の枠 (x, y, 幅, 高さ)。2 行分の高さ
+    pub label: (f32, f32, f32, f32),
+    pub font_size: f32,
+    pub line_height: f32,
+}
+
+/// 正方形ボタンのアイコンの最大の一辺 (DIP)。アイコンはこの大きさで取得する
+pub const TILE_ICON_MAX: f32 = 48.0;
+const TILE_ICON_MIN: f32 = 16.0;
+
+/// 正方形ボタン (`w`×`h`) の中で、アイコンを上部中央、名前 (最大 2 行) を下部中央に置く。
+/// 余白・文字・アイコンの大きさはボタンの大きさに合わせて変える。
+pub fn tile_parts(w: f32, h: f32) -> TileParts {
+    let s = w.min(h).max(1.0);
+    let pad = (s * 0.07).clamp(4.0, 10.0);
+    let font_size = (s * 0.13).clamp(10.0, 13.0);
+    let line_height = (font_size * 1.3).round();
+    let label_h = line_height * 2.0;
+    let label_y = (h - pad - label_h).max(0.0);
+    let gap = (s * 0.04).clamp(2.0, 6.0);
+    let area_h = (label_y - gap - pad).max(0.0);
+    let icon = area_h
+        .min(s * 0.5)
+        .clamp(TILE_ICON_MIN, TILE_ICON_MAX)
+        .floor();
+    let icon_y = pad + ((area_h - icon) / 2.0).max(0.0);
+    let label_pad = (pad * 0.5).max(2.0);
+    TileParts {
+        icon: (((w - icon) / 2.0).round(), icon_y.round(), icon),
+        label: (label_pad, label_y, (w - label_pad * 2.0).max(0.0), label_h),
+        font_size,
+        line_height,
+    }
+}
+
 /// 上部表示用の文字列 `幅×高さ N列`。
 pub fn status_text(width: f64, height: f64, columns: usize) -> String {
     format!("{}×{} {}列", width.round(), height.round(), columns)
@@ -82,6 +122,26 @@ mod tests {
         assert_eq!(column_sizes(5, 3), vec![2, 2, 1]);
         assert_eq!(column_sizes(2, 3), vec![1, 1, 0]);
         assert_eq!(cells(5, 3), vec![(0, 0), (0, 1), (1, 0), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn tile_parts_fit_inside() {
+        for size in [58.0, 70.0, 88.0, 120.0, 232.0] {
+            let t = tile_parts(size, size);
+            let (ix, iy, is) = t.icon;
+            let (lx, ly, lw, lh) = t.label;
+            // アイコンは中央、名前の上に重ならず、どちらもボタン内に収まる
+            assert!((ix + is / 2.0 - size / 2.0).abs() <= 0.5, "{size}");
+            assert!(iy >= 0.0 && iy + is <= ly, "{size}");
+            assert!(lx >= 0.0 && lx + lw <= size && ly + lh <= size, "{size}");
+            assert!((TILE_ICON_MIN..=TILE_ICON_MAX).contains(&is), "{size}");
+            assert!((10.0..=13.0).contains(&t.font_size));
+            assert_eq!(lh, t.line_height * 2.0);
+        }
+        // 大きいボタンほどアイコンと文字が大きい (上限まで)
+        assert!(tile_parts(70.0, 70.0).icon.2 < tile_parts(120.0, 120.0).icon.2);
+        assert!(tile_parts(70.0, 70.0).font_size < tile_parts(120.0, 120.0).font_size);
+        assert_eq!(tile_parts(232.0, 232.0).icon.2, TILE_ICON_MAX);
     }
 
     #[test]
