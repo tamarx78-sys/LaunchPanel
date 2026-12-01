@@ -246,6 +246,8 @@ pub struct App {
     footer: Option<String>,
     /// アイコンを取得している画素サイズ (ボタンの形と DPI で決まる)
     icon_px: i32,
+    /// 起動時に要求したアイコンのうち、まだ届いていない件数 (揃ったら所要時間をログへ書いて None)
+    startup_icons: Option<usize>,
 }
 
 impl App {
@@ -305,6 +307,8 @@ impl App {
             exiting: false,
             footer: None,
             icon_px,
+            // 全アイテム + 取得失敗時のアイコン
+            startup_icons: Some(config.items.len() + 1),
         });
         for item in config.items {
             app.push_entry(item);
@@ -376,6 +380,13 @@ impl App {
             crate::log::write("デスクトップのダブルクリック監視を開始できませんでした。");
         }
         self.show("起動");
+        if let Some(ms) = crate::log::since_process_start_ms() {
+            crate::log::write(&format!(
+                "起動時間: プロセス開始から表示まで {ms} ms ({} 件、アイコン {} px)",
+                self.entries.len(),
+                self.icon_px
+            ));
+        }
     }
 
     /// 保存済みの内側サイズで、プライマリモニターの作業領域中央に置く。
@@ -1554,6 +1565,17 @@ impl App {
 
     fn on_icons(&mut self) {
         for (id, pixels) in self.icons.drain() {
+            if let Some(n) = &mut self.startup_icons {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.startup_icons = None;
+                    if let Some(ms) = crate::log::since_process_start_ms() {
+                        crate::log::write(&format!(
+                            "起動時間: プロセス開始からアイコンが揃うまで {ms} ms"
+                        ));
+                    }
+                }
+            }
             if id == FALLBACK_ICON_ID {
                 self.fallback = pixels;
                 self.fallback_bitmap = None;
