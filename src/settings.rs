@@ -610,8 +610,8 @@ impl SettingsDialog {
             .push((T::Reset, Rect::new(MARGIN, y, 150.0, CTRL_H)));
         y += CTRL_H + 22.0;
 
-        // 4. ホットキー
-        heading(&mut l, &mut y, "ホットキー");
+        // 4. 呼び出し (ホットキーとデスクトップのダブルクリック)
+        heading(&mut l, &mut y, "呼び出し");
         let mut x = MARGIN;
         for (i, w) in [62.0, 62.0, 66.0, 62.0].into_iter().enumerate() {
             l.controls.push((
@@ -640,10 +640,6 @@ impl SettingsDialog {
                 ui::pal().muted,
             ),
         }
-        y += 12.0;
-
-        // 5. 実験的機能
-        heading(&mut l, &mut y, "実験的機能");
         row(
             &mut l,
             &mut y,
@@ -655,7 +651,7 @@ impl SettingsDialog {
         caption(
             &mut l,
             &mut y,
-            "Windows の更新、Explorer の構成、他のアプリのフックやオーバーレイによって、動作が影響を受ける場合があります。",
+            "ダブルクリックした位置に表示します。Ctrl を押しながらダブルクリックすると、情報エリア・出力先の切り替えを隠し横長のボタンにしたシンプルな表示 (v2.3.0 相当) で表示します (設定は変わらず、次に呼び出す時は元の表示)。",
             ui::pal().muted,
         );
         l.height = y + 8.0;

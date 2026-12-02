@@ -41,6 +41,8 @@ pub const WM_APP_SHOW: u32 = WM_APP + 10;
 pub const WM_APP_SHELL: u32 = WM_APP + 11;
 pub const WM_APP_ICON: u32 = WM_APP + 12;
 pub const WM_APP_DESKTOP: u32 = WM_APP + 13;
+/// Ctrl を押しながらのデスクトップのダブルクリック (シンプルモードで表示)
+pub const WM_APP_DESKTOP_SIMPLE: u32 = WM_APP + 18;
 /// オーディオ出力の変更通知 (既定の出力先・接続状態)
 pub const WM_APP_AUDIO: u32 = WM_APP + 17;
 
@@ -271,6 +273,9 @@ pub struct App {
     audio_current: Option<String>,
     audio_available: [bool; 2],
     audio_names: [String; 2],
+    /// シンプルモード (v2.3.0 相当の表示)。Ctrl を押しながらデスクトップをダブルクリックして
+    /// 呼び出した時だけ。保存した設定は変えず、次に別の方法で呼び出すと元の表示に戻る
+    simple: bool,
 }
 
 impl App {
@@ -345,6 +350,7 @@ impl App {
             audio_current: None,
             audio_available: [false; 2],
             audio_names: Default::default(),
+            simple: false,
         });
         for item in config.items {
             app.push_entry(item);
@@ -445,6 +451,12 @@ impl App {
 
     /// 従来の位置で復帰し、前面化して入力フォーカスを得る。`reason` は診断ログ用の呼び出し元。
     pub fn show(&mut self, reason: &str) {
+        self.show_mode(reason, false);
+    }
+
+    /// 表示する。`simple` ならシンプルモード、そうでなければ設定どおりの表示にしてから出す。
+    fn show_mode(&mut self, reason: &str, simple: bool) {
+        self.set_simple(simple);
         self.ensure_on_screen();
         if !self.settings.window.remember_page {
             // 呼び出し時は 1 ページ目から (スライドさせずに切り替える)
@@ -590,13 +602,46 @@ impl App {
 
     /// デスクトップのダブルクリック位置 (物理座標) へ左上を合わせて復帰する。
     /// 非表示のまま移動してから表示するので、以前の位置は見えない。
-    fn show_at(&mut self, x: i32, y: i32) {
+    /// `simple` なら (Ctrl を押しながらのダブルクリック) シンプルモードで表示する。
+    fn show_at(&mut self, x: i32, y: i32, simple: bool) {
         crate::log::debug(&format!("デスクトップのダブルクリックで復帰: ({x}, {y})"));
         let rc = self.window_rect();
         let area = window::work_area_at(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let (x, y) = window::clamp_into(x, y, rc.right - rc.left, rc.bottom - rc.top, area);
         window::move_to(self.hwnd, x, y);
-        self.show("デスクトップのダブルクリック");
+        if simple {
+            self.show_mode("Ctrl + デスクトップのダブルクリック (シンプルモード)", true);
+        } else {
+            self.show_mode("デスクトップのダブルクリック", false);
+        }
+    }
+
+    /// シンプルモード (v2.3.0 相当: 横長のボタン、情報エリア・出力先の切り替えなし) の切り替え。
+    /// 保存した設定は変えず、表示に使う値だけを差し替えて並べ直す (アニメーションなし)。
+    fn set_simple(&mut self, simple: bool) {
+        if self.simple == simple {
+            return;
+        }
+        self.simple = simple;
+        self.relayout(false);
+    }
+
+    /// いま表示に使うボタンの形 (シンプルモードでは横長)。
+    fn shape(&self) -> ButtonShape {
+        if self.simple {
+            ButtonShape::Wide
+        } else {
+            self.settings.window.button_shape
+        }
+    }
+
+    /// いま表示に使う 1 列の幅 (シンプルモードでは横長の列幅)。
+    fn column_width(&self) -> f64 {
+        if self.simple {
+            self.settings.window.width
+        } else {
+            self.settings.window.column_width()
+        }
     }
 
     fn hide(&mut self, reason: &str) {
@@ -715,7 +760,7 @@ impl App {
 
     /// 情報エリアの配置と高さを、幅・項目数から決める。高さが足りなければ出さない。
     fn update_dash(&mut self) {
-        if self.monitor.is_none() {
+        if self.monitor.is_none() || self.simple {
             self.info_h = 0.0;
             return;
         }
@@ -731,7 +776,8 @@ impl App {
     /// 情報エリアの値を取り直して描き、次の秒の変わり目に再び呼ばれるようにする。
     /// 項目数 (ドライブの増減・GPU の有無) が変われば並べ直す。
     fn tick_dashboard(&mut self) {
-        let Some(monitor) = &self.monitor else {
+        // シンプルモードでは描かない (収集は続けるので、元の表示に戻すとすぐ履歴が見える)
+        let Some(monitor) = self.monitor.as_ref().filter(|_| !self.simple) else {
             self.kill_timer(TIMER_CLOCK);
             return;
         };
@@ -769,11 +815,7 @@ impl App {
     }
 
     fn column_count(&self) -> usize {
-        layout::column_count(
-            self.width as f64,
-            self.settings.window.column_width(),
-            self.entries.len(),
-        )
+        layout::column_count(self.width as f64, self.column_width(), self.entries.len())
     }
 
     /// 現在の幅から列数を決め、左列の上から下へ、次に右の列へ配置する。
@@ -789,7 +831,7 @@ impl App {
         };
         let columns = self.column_count();
         let column_w = self.width / columns as f32;
-        let cell = Cell::of(self.settings.window.button_shape, column_w);
+        let cell = Cell::of(self.shape(), column_w);
         self.cell = cell;
         let body = self.body_height();
         let (per_page, pages) = layout::paginate(
@@ -885,6 +927,9 @@ impl App {
     /// 下部の出力先の切り替えの配置 (「OUTPUT」の位置と、各ボタン)。表示しない時は None。
     /// 未設定の時はボタンを 1 つ (設定を開く) だけ返す。
     fn audio_parts(&self) -> Option<(Rect, Vec<(Hit, Rect)>)> {
+        if self.simple {
+            return None;
+        }
         self.audio.as_ref()?;
         let gfx = &self.gfx;
         let (h, y) = (24.0, self.height - 8.0 - 24.0);
@@ -1576,7 +1621,7 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let column = self.settings.window.column_width();
+        let column = self.column_width();
         let columns = layout::column_count(w as f64 / scale, column, self.entries.len());
         let target_dip = layout::snapped_width(columns, column);
         let target_px = (target_dip * scale).round() as i32;
@@ -2066,7 +2111,7 @@ impl App {
             } else {
                 None
             });
-        let draw = match self.settings.window.button_shape {
+        let draw = match self.shape() {
             ButtonShape::Wide => crate::ui::item_button,
             ButtonShape::Square => crate::ui::item_tile,
         };
@@ -2251,7 +2296,8 @@ impl App {
             }
             WM_APP_ICON => self.on_icons(),
             WM_APP_AUDIO => self.refresh_audio(),
-            WM_APP_DESKTOP => self.show_at(wparam.0 as i32, lparam.0 as i32),
+            WM_APP_DESKTOP => self.show_at(wparam.0 as i32, lparam.0 as i32, false),
+            WM_APP_DESKTOP_SIMPLE => self.show_at(wparam.0 as i32, lparam.0 as i32, true),
             crate::settings::WM_APP_SETTINGS => self.on_settings_closed(wparam.0 == 1),
             crate::settings::WM_APP_PREVIEW => {
                 self.preview_look = crate::settings::preview_look();
@@ -2399,6 +2445,11 @@ fn on_shell_event(event: ShellEvent) {
     post(WM_APP_SHELL, event.to_wparam(), 0);
 }
 
-fn on_desktop_double_click(x: i32, y: i32) {
-    post(WM_APP_DESKTOP, x as usize, y as isize);
+fn on_desktop_double_click(x: i32, y: i32, ctrl: bool) {
+    let msg = if ctrl {
+        WM_APP_DESKTOP_SIMPLE
+    } else {
+        WM_APP_DESKTOP
+    };
+    post(msg, x as usize, y as isize);
 }
