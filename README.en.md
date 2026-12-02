@@ -23,7 +23,8 @@ The screenshots show the Japanese UI.
 ### Showing the window
 
 - Global hotkey (default: `Ctrl + Alt + Shift + M`)
-- Double-click empty desktop space to show the window there (experimental)
+- Double-click empty desktop space to show the window there (on by default; can be turned off in the settings)
+- **Simple mode** (v3.1.0 and later): Ctrl + double-click empty desktop space to show a simple, v2.3.0-style view with wide buttons and without the info area or audio output switching (settings are not changed, and the next normal call shows the usual view)
 - Hides automatically when it loses focus; pin it to keep it shown
 
 ### Registering and organizing
@@ -74,7 +75,7 @@ Audio output switching uses an undocumented Windows interface (IPolicyConfig) to
 
 ## Download
 
-Get `LaunchPanel-v3.0.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
+Get `LaunchPanel-v3.1.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
 
 To update, quit LaunchPanel with Exit in the tray menu, then replace `LaunchPanel.exe` with the new one. Your settings (`LaunchPanel.json`) are kept (v2 settings work as-is in v3).
 
@@ -94,7 +95,7 @@ Settings are saved as `LaunchPanel.json` in the same folder as the executable, s
 - Background images must be smaller than 2000 pixels in both width and height.
 - Hotkey changes take effect the next time LaunchPanel starts.
 - Put the executable in a writable folder (settings cannot be saved in folders such as `C:\Program Files`).
-- Desktop double-click detection uses a low-level mouse hook only while the feature is enabled (input is always passed on, never consumed). Desktop icon positions are read with UI Automation.
+- Desktop double-click detection uses a low-level mouse hook only while the feature is enabled (it is on by default) (input is always passed on, never consumed). Desktop icon positions are read with UI Automation.
 - Because the executable is new and unsigned, some antivirus products may report a false positive based on machine-learning detection.
 - LaunchPanel records the startup time and when and why the window is shown or hidden (and whether it could come to the front) in `LaunchPanel.log` next to the executable, to help track down cases where it fails to appear or hide.
 - LaunchPanel currently supports Windows only.

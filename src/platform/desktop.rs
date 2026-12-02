@@ -38,7 +38,8 @@ use windows::core::{PCWSTR, w};
 use crate::platform::window::class_name;
 
 /// ダブルクリックの通知先 (判定スレッドから物理スクリーン座標で呼ばれる)。
-type ClickCallback = fn(x: i32, y: i32);
+/// `ctrl` は 2 回目の押下時に Ctrl キーが押されていたか。
+type ClickCallback = fn(x: i32, y: i32, ctrl: bool);
 
 /// フックを付け直す間隔
 const REHOOK_INTERVAL_MS: u32 = 2 * 60 * 1000;
@@ -61,6 +62,8 @@ struct Running {
 struct Candidate {
     first: POINT,
     second: POINT,
+    /// 2回目の押下時に Ctrl キーが押されていた
+    ctrl: bool,
     /// 2回目の解放を受けた時刻
     at: Instant,
 }
@@ -109,7 +112,7 @@ pub fn start(callback: ClickCallback) -> bool {
                             age.as_millis()
                         ));
                     } else {
-                        notify(c.second);
+                        notify(c.second, c.ctrl);
                     }
                 }
             }
@@ -162,9 +165,19 @@ pub fn stop() {
     let _ = running.worker.join();
 }
 
-fn notify(pt: POINT) {
+fn notify(pt: POINT, ctrl: bool) {
     if let Some(cb) = CALLBACK.get() {
-        cb(pt.x, pt.y);
+        cb(pt.x, pt.y, ctrl);
+    }
+}
+
+/// Ctrl キーがいま押されているか (低レベルフックの中では物理的な状態)。
+fn ctrl_down() -> bool {
+    // SAFETY: キー状態の参照のみ
+    unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+        ) < 0
     }
 }
 
@@ -237,6 +250,7 @@ fn on_mouse(msg: u32, pt: POINT, time: u32) {
                     s.armed = Some(Candidate {
                         first,
                         second: pt,
+                        ctrl: ctrl_down(),
                         at: Instant::now(),
                     });
                 } else {

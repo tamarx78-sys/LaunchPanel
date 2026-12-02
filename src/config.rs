@@ -18,6 +18,9 @@ pub const MAX_SQUARE_WIDTH: f64 = 240.0;
 pub const DEFAULT_HEIGHT: f64 = 600.0;
 pub const MIN_INNER_SIZE: f64 = 200.0;
 pub const DEFAULT_SHADOW_OPACITY: i32 = 40;
+/// 設定ファイルの形式の版 (`settings.version`)。古い版を読んだ時の移行に使う。
+/// 3: デスクトップのダブルクリックを標準機能にした (v3.1.0)。それより前の設定では有効にする
+pub const SETTINGS_VERSION: u32 = 3;
 /// ボタンの色の数 (標準 + グループの色)。アイテムの `color` は 0 (標準) ～ この値 - 1
 pub const BUTTON_COLORS: usize = 6;
 /// グループの色 (色 1～5) の既定値。既定の文字色 (明るい灰色) が読める中間の明るさの青・緑・赤・紫・黄土
@@ -285,7 +288,7 @@ impl Default for Settings {
             blur: DEFAULT_BLUR,
             tint: DEFAULT_TINT,
             item_button: ItemButtonSettings::default(),
-            desktop_double_click: false,
+            desktop_double_click: true,
             skin: crate::skin::default_id().to_owned(),
             dashboard: DashboardSettings::default(),
             audio: AudioSettings::default(),
@@ -385,7 +388,14 @@ fn read_settings(node: &Map<String, Value>, s: &mut Settings) {
             }
         }
     }
-    s.desktop_double_click = boolean(node.get("desktop_double_click")).unwrap_or(false);
+    // 版 3 からデスクトップのダブルクリックは標準機能。それより前の設定では、無効にしていても有効にする
+    // (移行は 1 回だけ。保存すると版 3 になり、以後は利用者が選んだ値を使う)
+    let version = number(node.get("version")).unwrap_or(0.0);
+    s.desktop_double_click = if version < 3.0 {
+        true
+    } else {
+        boolean(node.get("desktop_double_click")).unwrap_or(true)
+    };
     s.skin = string(node.get("skin"))
         .filter(|id| crate::skin::index_of(id).is_some())
         .unwrap_or(crate::skin::default_id())
@@ -508,6 +518,7 @@ pub fn serialize(config: &Config) -> String {
     let b = &s.item_button;
     let root = json!({
         "settings": {
+            "version": SETTINGS_VERSION,
             "window": window,
             "hotkey": {
                 "ctrl": s.hotkey.ctrl,
@@ -678,7 +689,7 @@ mod tests {
                 Rgb(7, 8, 9),
             ],
         };
-        c.settings.desktop_double_click = true;
+        c.settings.desktop_double_click = false;
         c.settings.skin = "fallout".into();
         c.settings.audio = AudioSettings {
             enabled: true,
@@ -733,7 +744,8 @@ mod tests {
         assert!(!c.settings.hotkey.alt);
         assert_eq!(c.settings.hotkey.key, 'K');
         assert_eq!(c.settings.item_button, ItemButtonSettings::default());
-        assert!(!c.settings.desktop_double_click);
+        // 版のない (v3.0.0 以前の) 設定では、デスクトップのダブルクリックを有効にする
+        assert!(c.settings.desktop_double_click);
         assert_eq!(c.settings.backdrop, Backdrop::Wallpaper);
         assert_eq!(
             (c.settings.blur, c.settings.tint),
@@ -887,6 +899,32 @@ mod tests {
         assert_eq!(c.settings.audio.devices[0].id, "X");
         assert_eq!(c.settings.audio.devices[0].name, "");
         assert_eq!(c.settings.audio.devices[1], AudioDevice::default());
+    }
+
+    #[test]
+    fn desktop_double_click_migrates_once() {
+        let read = |json: &str| parse(json).unwrap().0.settings.desktop_double_click;
+        // 以前の版で無効にしていても、版 3 未満なら有効にする
+        assert!(read(r#"{"settings":{"desktop_double_click":false}}"#));
+        assert!(read(
+            r#"{"settings":{"version":2,"desktop_double_click":false}}"#
+        ));
+        // 版 3 以降は利用者の選択どおり
+        assert!(!read(
+            r#"{"settings":{"version":3,"desktop_double_click":false}}"#
+        ));
+        assert!(read(r#"{"settings":{"version":3}}"#));
+        // 書き出すと版 3 になり、無効の選択が保たれる
+        let mut c = Config::default();
+        c.settings.desktop_double_click = false;
+        assert!(
+            !parse(&serialize(&c))
+                .unwrap()
+                .0
+                .settings
+                .desktop_double_click
+        );
+        assert!(Config::default().settings.desktop_double_click);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "launchpanel"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 authors = ["Tamarx78-sys"]
 description = "A lightweight, dependency-free launcher panel for Windows"
