@@ -73,7 +73,7 @@ Fallout 風のスキンでは、ボタンの背景色 (標準)・透過率・テ
 
 ## ダウンロード
 
-[Releases](https://github.com/tamarx78-sys/LaunchPanel/releases) から `LaunchPanel-v3.0.0.zip` を取得し、`LaunchPanel.exe` を書き込み可能なフォルダーに置いて起動してください。
+[Releases](https://github.com/tamarx78-sys/LaunchPanel/releases) から `LaunchPanel-v3.1.0.zip` を取得し、`LaunchPanel.exe` を書き込み可能なフォルダーに置いて起動してください。
 
 更新する時は、LaunchPanelをタスクトレイのメニューの「終了」で終了してから、`LaunchPanel.exe` を新しいものに置き換えます。設定 (`LaunchPanel.json`) はそのまま引き継がれます (v2 の設定も v3 でそのまま使えます)。
 
