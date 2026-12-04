@@ -35,6 +35,8 @@ const NIXIE_CORE: Color = rgba(255, 220, 160, 255);
 const NIXIE_GHOST: Color = rgba(120, 50, 18, 70);
 const METER_TEXT: Color = rgba(228, 238, 255, 255);
 const LABEL_TEXT: Color = rgba(250, 232, 205, 255);
+/// ポインターを重ねたキーの光が、枠の線から内側・外側へ広がる幅 (DIP)
+const GLOW_SPREAD: f32 = 10.0;
 /// ポインターを重ねたキーの縁の光 (にじみと芯)
 const GLOW: Color = rgba(140, 205, 255, 255);
 const GLOW_CORE: Color = rgba(215, 240, 255, 255);
@@ -267,20 +269,7 @@ pub fn key(gfx: &Gfx, r: Rect, hovered: bool, group: Option<Color>, opacity: f32
         );
     }
     if hovered {
-        // 縁から外へ広がる青白い光 (外ほど薄く 4 段)。素材の光る縁は小さく縮めると細くなるので補う
-        for (grow, width, alpha) in [
-            (6.0, 4.0, 0.08),
-            (4.0, 3.0, 0.14),
-            (2.2, 2.0, 0.24),
-            (1.0, 1.5, 0.40),
-        ] {
-            gfx.stroke_round(
-                r.inset(-grow, -grow),
-                corner + grow,
-                GLOW.with_alpha(alpha * opacity),
-                width,
-            );
-        }
+        glow(gfx, r, corner, opacity);
     }
     let index = hovered as usize;
     let bitmap = KEY_SOURCES.with(|cell| {
@@ -326,6 +315,34 @@ pub fn key(gfx: &Gfx, r: Rect, hovered: bool, group: Option<Color>, opacity: f32
     if hovered {
         // 縁そのものも明るく光らせる
         gfx.stroke_round(r, corner, GLOW_CORE.with_alpha(0.9 * opacity), 1.5);
+    }
+}
+
+/// ポインターを重ねたキーの光: 枠の線から内側と外側へ、それぞれ [`GLOW_SPREAD`] DIP まで
+/// 1 DIP ごとの帯を重ね、離れるほど薄くする (素材の光る縁は小さく縮めると細くなるので補う)。
+fn glow(gfx: &Gfx, r: Rect, corner: f32, opacity: f32) {
+    let steps = GLOW_SPREAD as usize;
+    for k in 0..steps {
+        // 離れるほど一定の割合で薄く (2 乗で落とすと端まで届いて見えない)
+        let fade = 1.0 - k as f32 / GLOW_SPREAD;
+        let d = k as f32;
+        // 外側の帯 (枠から d..d+1 外)
+        gfx.stroke_round(
+            r.inset(-(d + 1.0), -(d + 1.0)),
+            corner + d + 1.0,
+            GLOW.with_alpha(0.30 * fade * opacity),
+            1.0,
+        );
+        // 内側の帯 (枠から d..d+1 内)
+        let inner = r.inset(d, d);
+        if inner.w > 2.0 && inner.h > 2.0 {
+            gfx.stroke_round(
+                inner,
+                (corner - d).max(1.0),
+                GLOW.with_alpha(0.22 * fade * opacity),
+                1.0,
+            );
+        }
     }
 }
 
