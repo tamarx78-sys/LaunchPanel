@@ -76,7 +76,7 @@ Audio output switching uses an undocumented Windows interface (IPolicyConfig) to
 
 ## Download
 
-Get `LaunchPanel-v3.2.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
+Get `LaunchPanel-v3.3.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
 
 To update, quit LaunchPanel with Exit in the tray menu, then replace `LaunchPanel.exe` with the new one. Your settings (`LaunchPanel.json`) are kept (v2 settings work as-is in v3).
 
