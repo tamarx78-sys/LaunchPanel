@@ -23,6 +23,8 @@ static KEY_HOVER_PNG: &[u8] = include_bytes!("../assets/hifi/key_hover.png");
 const KEY_CORNER_SRC: f32 = 70.0;
 /// 地のアルミの明るさ (0..1)
 const BASE: f32 = 0.48;
+/// ヘアラインの強さ (行ごとのばらつき・長い筋・細かい筋に掛ける)
+const HAIRLINE: f32 = 0.5;
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::rgba(r, g, b, a)
@@ -33,6 +35,9 @@ const NIXIE_CORE: Color = rgba(255, 220, 160, 255);
 const NIXIE_GHOST: Color = rgba(120, 50, 18, 70);
 const METER_TEXT: Color = rgba(228, 238, 255, 255);
 const LABEL_TEXT: Color = rgba(250, 232, 205, 255);
+/// ポインターを重ねたキーの縁の光 (にじみと芯)
+const GLOW: Color = rgba(140, 205, 255, 255);
+const GLOW_CORE: Color = rgba(215, 240, 255, 255);
 const LED_ON: Color = rgba(110, 150, 255, 255);
 const LED_OFF: Color = rgba(40, 52, 110, 200);
 const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
@@ -75,7 +80,8 @@ pub fn brushed(width: usize, height: usize, scale: f32) -> Pixels {
     let mut fine = vec![0f32; fine_n];
     for y in 0..height {
         let fy = y as f32 / height.max(1) as f32;
-        let row = 0.03 * rng.normal() + 0.10 * (-((fy - 0.30) / 0.22).powi(2)).exp() - 0.06 * fy;
+        let row = HAIRLINE * 0.03 * rng.normal() + 0.10 * (-((fy - 0.30) / 0.22).powi(2)).exp()
+            - 0.06 * fy;
         streak.iter_mut().for_each(|v| *v = rng.normal());
         fine.iter_mut().for_each(|v| *v = rng.normal());
         let line = &mut data[y * width * 4..(y + 1) * width * 4];
@@ -88,8 +94,8 @@ pub fn brushed(width: usize, height: usize, scale: f32) -> Pixels {
             };
             let v = BASE
                 + row
-                + 0.02 * lerp(&streak, streak_px)
-                + 0.012 * lerp(&fine, fine_px)
+                + HAIRLINE * 0.02 * lerp(&streak, streak_px)
+                + HAIRLINE * 0.012 * lerp(&fine, fine_px)
                 + column[x];
             let to = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             px[0] = to(v * 1.02);
@@ -260,6 +266,22 @@ pub fn key(gfx: &Gfx, r: Rect, hovered: bool, group: Option<Color>, opacity: f32
             c.with_alpha(0.22 * opacity),
         );
     }
+    if hovered {
+        // 縁から外へ広がる青白い光 (外ほど薄く 4 段)。素材の光る縁は小さく縮めると細くなるので補う
+        for (grow, width, alpha) in [
+            (6.0, 4.0, 0.08),
+            (4.0, 3.0, 0.14),
+            (2.2, 2.0, 0.24),
+            (1.0, 1.5, 0.40),
+        ] {
+            gfx.stroke_round(
+                r.inset(-grow, -grow),
+                corner + grow,
+                GLOW.with_alpha(alpha * opacity),
+                width,
+            );
+        }
+    }
     let index = hovered as usize;
     let bitmap = KEY_SOURCES.with(|cell| {
         let mut cell = cell.borrow_mut();
@@ -300,6 +322,10 @@ pub fn key(gfx: &Gfx, r: Rect, hovered: bool, group: Option<Color>, opacity: f32
                 opacity,
             );
         }
+    }
+    if hovered {
+        // 縁そのものも明るく光らせる
+        gfx.stroke_round(r, corner, GLOW_CORE.with_alpha(0.9 * opacity), 1.5);
     }
 }
 
