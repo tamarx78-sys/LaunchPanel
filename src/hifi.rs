@@ -79,7 +79,7 @@ pub fn brushed(width: usize, height: usize, scale: f32) -> Pixels {
         streak.iter_mut().for_each(|v| *v = rng.normal());
         fine.iter_mut().for_each(|v| *v = rng.normal());
         let line = &mut data[y * width * 4..(y + 1) * width * 4];
-        for (x, px) in line.chunks_exact_mut(4).enumerate() {
+        for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let lerp = |vals: &[f32], step: f32| {
                 let p = x as f32 / step;
                 let i = p as usize;
@@ -626,8 +626,15 @@ mod tests {
     fn brushed_is_opaque_and_mid_gray() {
         let p = brushed(120, 80, 1.5);
         assert_eq!(p.data.len(), 120 * 80 * 4);
-        assert!(p.data.chunks_exact(4).all(|c| c[3] == 255));
-        let mean = p.data.chunks_exact(4).map(|c| c[1] as f32).sum::<f32>() / (120.0 * 80.0);
+        assert!(p.data.as_chunks::<4>().0.iter().all(|c| c[3] == 255));
+        let mean = p
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| c[1] as f32)
+            .sum::<f32>()
+            / (120.0 * 80.0);
         assert!((90.0..150.0).contains(&mean), "{mean}");
     }
 
