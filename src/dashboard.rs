@@ -342,6 +342,14 @@ pub struct OutputButton<'a> {
 /// オーディオ機器の入出力セレクターのように、選ばれている側だけ表示灯が点く。
 pub fn output_selector(gfx: &Gfx, label: Rect, buttons: &[OutputButton]) {
     let p = crate::skin::palette();
+    if p.style == crate::skin::Style::HiFi {
+        // Hi-Fi: 明るい刻印と、青く光る押しボタン
+        crate::hifi::output_label(gfx, label);
+        for b in buttons {
+            crate::hifi::output_button(gfx, b.rect, b.name, b.current, b.available, b.hovered);
+        }
+        return;
+    }
     let dim = p.overlay_text.with_alpha(0.5);
     engraved(gfx, "OUTPUT", label, dim, TextStyle::Engrave, tracked(1.8));
     for b in buttons {

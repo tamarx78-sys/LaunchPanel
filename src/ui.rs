@@ -214,6 +214,7 @@ pub fn item_button(
     match pal().style {
         Style::Modern => item_button_modern(gfx, r, name, icon, s, color, hovered, opacity),
         Style::Terminal => item_button_terminal(gfx, r, name, icon, s, color, hovered, opacity),
+        Style::HiFi => item_button_hifi(gfx, r, name, icon, s, color, hovered, opacity),
     }
 }
 
@@ -338,6 +339,9 @@ pub fn item_tile(
 ) {
     let p = pal();
     let parts = crate::layout::tile_parts(r.w, r.h);
+    if p.style == Style::HiFi {
+        return item_tile_hifi(gfx, r, &parts, name, icon, s, color, hovered, opacity);
+    }
     let terminal = p.style == Style::Terminal;
     let fade = |c: Color| c.with_alpha(c.3 * opacity);
     let text_color = if terminal {
@@ -411,6 +415,89 @@ pub fn item_tile(
             Color::rgba(0xFF, 0xFF, 0xFF, 0x24).with_alpha(0x24 as f32 / 255.0 * opacity),
         );
         gfx.stroke_round(r, 6.0, p.accent_hover.with_alpha(opacity), 2.0);
+    }
+}
+
+/// Hi-Fi スキンのグループの色 (標準の色では None)。キーの中を薄く染める。
+fn hifi_group(s: &crate::config::ItemButtonSettings, color: usize) -> Option<Color> {
+    (1..crate::config::BUTTON_COLORS).contains(&color).then(|| {
+        let g = s.color(color);
+        Color::rgba(g.0, g.1, g.2, 255)
+    })
+}
+
+/// Hi-Fi スキンの横長のボタン: アクリルのキーに、左のアイコンと名前 (暖かい白、影付き)。
+#[allow(clippy::too_many_arguments)]
+fn item_button_hifi(
+    gfx: &Gfx,
+    r: Rect,
+    name: &str,
+    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    s: &crate::config::ItemButtonSettings,
+    color: usize,
+    hovered: bool,
+    opacity: f32,
+) {
+    const ICON: f32 = 20.0;
+    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+    if let Some(b) = icon {
+        gfx.bitmap(
+            b,
+            Rect::new(r.x + 10.0, r.y + (r.h - ICON) / 2.0, ICON, ICON),
+            opacity,
+        );
+    }
+    let style = if s.bold_text {
+        TextStyle::ItemBold
+    } else {
+        TextStyle::Item
+    };
+    let text = Rect::new(r.x + 38.0, r.y, (r.w - 48.0).max(0.0), r.h);
+    gfx.text(
+        name,
+        Rect::new(text.x, text.y + 1.0, text.w, text.h),
+        Color(0.0, 0.0, 0.0, 0.55 * opacity),
+        style,
+    );
+    gfx.text(name, text, crate::hifi::label_color(opacity), style);
+}
+
+/// Hi-Fi スキンの正方形のボタン: アクリルのキーに、上のアイコンと下の名前。
+#[allow(clippy::too_many_arguments)]
+fn item_tile_hifi(
+    gfx: &Gfx,
+    r: Rect,
+    parts: &crate::layout::TileParts,
+    name: &str,
+    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    s: &crate::config::ItemButtonSettings,
+    color: usize,
+    hovered: bool,
+    opacity: f32,
+) {
+    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+    if let Some(b) = icon {
+        let (ix, iy, size) = parts.icon;
+        gfx.bitmap(b, Rect::new(r.x + ix, r.y + iy, size, size), opacity);
+    }
+    let (lx, ly, lw, lh) = parts.label;
+    let style = if s.bold_text {
+        TextStyle::TileBold
+    } else {
+        TextStyle::Tile
+    };
+    for (dy, color) in [
+        (1.0, Color(0.0, 0.0, 0.0, 0.55 * opacity)),
+        (0.0, crate::hifi::label_color(opacity)),
+    ] {
+        gfx.tile_text(
+            name,
+            Rect::new(r.x + lx, r.y + ly + dy, lw, lh),
+            color,
+            style,
+            parts.font_size,
+            parts.line_height,
+        );
     }
 }
 

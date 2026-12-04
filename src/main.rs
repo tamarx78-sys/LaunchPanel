@@ -14,6 +14,7 @@ mod dashboard;
 mod dialog;
 mod droptarget;
 mod edit;
+mod hifi;
 mod history;
 mod items;
 mod layout;

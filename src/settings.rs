@@ -519,6 +519,14 @@ impl SettingsDialog {
 
         if self.tab == 1 {
             // 2. 背景
+            if self.skin().palette.style == crate::skin::Style::HiFi {
+                caption(
+                    &mut l,
+                    &mut y,
+                    "Hi-Fi (アルミ) スキンでは、背景はアルミの地になります。ここでの設定は、ほかのスキンとシンプルモード (Ctrl + デスクトップのダブルクリック) で使います。",
+                    ui::pal().warning,
+                );
+            }
             l.controls
                 .push((T::DropZone, Rect::new(MARGIN, y, cw, 120.0)));
             y += 130.0;
@@ -579,12 +587,12 @@ impl SettingsDialog {
             // 3. ボタン
             let b = &self.draft.item_button;
             if !self.skin().palette.uses_button_colors() {
-                caption(
-                    &mut l,
-                    &mut y,
-                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。",
-                    ui::pal().warning,
-                );
+                let text = if self.skin().palette.style == crate::skin::Style::HiFi {
+                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにアクリルのキーを使います。グループの色はキーの中を薄く染めて示し、太字の設定はそのまま効きます。"
+                } else {
+                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。"
+                };
+                caption(&mut l, &mut y, text, ui::pal().warning);
             }
             color_row(
                 &mut l,

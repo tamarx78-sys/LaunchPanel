@@ -52,6 +52,7 @@ Choose a skin under "Skin" at the top of the settings window to change the look 
 | --- | --- |
 | Standard | Rounded buttons and a calm dark color scheme. Button colors, transparency, and text color follow your settings |
 | Fallout-style (green terminal) | An old terminal screen: green monospace text on a dark green background, square frames, inverted highlight on hover, green monochrome icons, and scanlines |
+| Hi-Fi (aluminum) | The front panel of audio equipment: brushed aluminum with acrylic keys (their edges glow blue-white on hover), a Nixie-tube-style clock, and blue meters and LED bars |
 
 The Fallout-style skin uses its own colors instead of the button background color (standard), transparency, and text color settings. Group colors are shown as a bar on the left edge of each button, and bold text still applies. The background (image, blurred wallpaper, or acrylic) is covered with a dark green layer, so it shows through only faintly.
 
@@ -75,7 +76,7 @@ Audio output switching uses an undocumented Windows interface (IPolicyConfig) to
 
 ## Download
 
-Get `LaunchPanel-v3.2.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
+Get `LaunchPanel-v3.3.0.zip` from [Releases](https://github.com/tamarx78-sys/LaunchPanel/releases), put `LaunchPanel.exe` in a writable folder, and run it.
 
 To update, quit LaunchPanel with Exit in the tray menu, then replace `LaunchPanel.exe` with the new one. Your settings (`LaunchPanel.json`) are kept (v2 settings work as-is in v3).
 
@@ -130,6 +131,8 @@ cargo test --release -- --ignored --nocapture
 
 The product specification is in [docs/SPECIFICATION.md](docs/SPECIFICATION.md) (Japanese).
 
-## License
+## License and credits
 
 [MIT License](LICENSE)
+
+- The clock digits of the Hi-Fi skin are a digits-only subset of [Nixie One](https://fonts.google.com/specimen/Nixie+One) by Jovanny Lemonad, renamed to "LaunchPanel Clock Digits", and used under the SIL Open Font License 1.1 ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
