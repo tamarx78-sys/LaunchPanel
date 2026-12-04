@@ -4,6 +4,7 @@
 //! 物理ピクセルへの変換は Direct2D に任せる。HwndRenderTarget の Present は垂直同期を待つので、
 //! アニメーション中は描画のたびに次のフレームを要求するだけで、表示のリフレッシュレートに揃う。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
@@ -118,6 +119,8 @@ pub enum TextStyle {
     Readout,
     /// ドライブの空き容量 (右寄せ・小)
     ReadoutSmall,
+    /// Hi-Fi スキンの時計の数字 (同梱の数字だけの字体。中央寄せ。大きさは [`Gfx::text_size`] で指定)
+    Clock,
 }
 
 /// 文字の付加的な描き方 ([`Gfx::text_fx`])。
@@ -254,6 +257,10 @@ pub struct Gfx {
     glyph: IDWriteTextFormat,
     /// 数字の幅を揃える字形の指定 ([`TextFx::tabular`])
     tabular: Option<IDWriteTypography>,
+    /// 同梱の時計の数字の字体 (Windows 10 1709 より前などで作れなければ None。その時は細字の字体で代用)
+    clock: Option<IDWriteTextFormat>,
+    /// 計算で作ったビットマップ (Hi-Fi スキンの地やキー) の使い回し: (鍵, 世代, ビットマップ)
+    generated: RefCell<Vec<(u64, u64, ID2D1Bitmap)>>,
     /// レンダーターゲットを作り直すたびに増える。ビットマップはこの世代のものだけ有効
     pub generation: u64,
 }
@@ -281,6 +288,7 @@ impl Gfx {
             )?;
             let fonts_skin = crate::skin::current_index();
             let fonts = Fonts::new(&dwrite, crate::skin::palette())?;
+            let clock = clock_format(&dwrite);
             let tabular = dwrite.CreateTypography().ok().filter(|t| {
                 t.AddFontFeature(DWRITE_FONT_FEATURE {
                     nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -298,6 +306,8 @@ impl Gfx {
                 fonts_skin,
                 glyph,
                 tabular,
+                clock,
+                generated: RefCell::new(Vec::new()),
                 generation: 0,
             })
         }
@@ -338,6 +348,7 @@ impl Gfx {
             TextStyle::Engrave => &self.fonts.engrave,
             TextStyle::Readout => &self.fonts.readout,
             TextStyle::ReadoutSmall => &self.fonts.readout_small,
+            TextStyle::Clock => self.clock.as_ref().unwrap_or(&self.fonts.dial),
         }
     }
 
@@ -666,6 +677,160 @@ impl Gfx {
         }
     }
 
+    /// 文字の大きさを指定して描く (時計の数字など)。
+    pub fn text_size(&self, s: &str, r: Rect, color: Color, style: TextStyle, size: f32) {
+        let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
+            return;
+        };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        unsafe {
+            let Ok(layout) =
+                self.dwrite
+                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
+            else {
+                return;
+            };
+            let _ = layout.SetFontSize(
+                size,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: text.len() as u32,
+                },
+            );
+            t.DrawTextLayout(
+                windows_numerics::Vector2 { X: r.x, Y: r.y },
+                &layout,
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+
+    /// 上から下へのグラデーションで角丸を塗る。
+    pub fn fill_round_vgrad(&self, r: Rect, radius: f32, top: Color, bottom: Color) {
+        self.fill_round_stops(r, radius, &[(0.0, top), (1.0, bottom)]);
+    }
+
+    /// 上から下へ、位置 (0..1) と色の組で決めたグラデーションで角丸を塗る。
+    pub fn fill_round_stops(&self, r: Rect, radius: f32, stops: &[(f32, Color)]) {
+        let Some(t) = &self.target else { return };
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|(p, c)| D2D1_GRADIENT_STOP {
+                position: *p,
+                color: c.d2d(),
+            })
+            .collect();
+        // SAFETY: ブラシの生成と描画中のターゲットへの描画
+        unsafe {
+            let Ok(collection) =
+                t.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            else {
+                return;
+            };
+            let Ok(brush) = t.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: windows_numerics::Vector2 { X: r.x, Y: r.y },
+                    endPoint: windows_numerics::Vector2 {
+                        X: r.x,
+                        Y: r.y + r.h,
+                    },
+                },
+                None,
+                &collection,
+            ) else {
+                return;
+            };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            t.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
+    /// 円を塗る。
+    pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, color: Color) {
+        self.fill_round(
+            Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
+            radius,
+            color,
+        );
+    }
+
+    /// 1 DIP あたりの物理画素数 (レンダーターゲットの DPI から)。
+    pub fn scale(&self) -> f32 {
+        let Some(t) = &self.target else { return 1.0 };
+        let (mut x, mut y) = (96.0f32, 96.0f32);
+        // SAFETY: 参照のみ
+        unsafe { t.GetDpi(&mut x, &mut y) };
+        (x / 96.0).max(0.5)
+    }
+
+    /// 計算で作るビットマップを鍵ごとに使い回す。今のレンダーターゲットで作ったものがなければ
+    /// `make` で画素を作ってビットマップにする (古いものから捨て、最大 8 個まで持つ)。
+    pub fn generated(
+        &self,
+        key: u64,
+        make: impl FnOnce() -> Option<Pixels>,
+    ) -> Option<ID2D1Bitmap> {
+        let mut cache = self.generated.borrow_mut();
+        if let Some(i) = cache
+            .iter()
+            .position(|(k, g, _)| *k == key && *g == self.generation)
+        {
+            let entry = cache.remove(i);
+            let bitmap = entry.2.clone();
+            cache.push(entry);
+            return Some(bitmap);
+        }
+        let bitmap = self.create_bitmap(&make()?)?;
+        cache.retain(|(_, g, _)| *g == self.generation);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((key, self.generation, bitmap.clone()));
+        Some(bitmap)
+    }
+
+    /// PNG などの画像のバイト列を、乗算済み BGRA の画素にする。
+    pub fn decode_image(&self, bytes: &[u8]) -> Option<Pixels> {
+        // SAFETY: WIC によるメモリ上の画像の読み込みと変換
+        unsafe {
+            let stream = self.wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeMedianCut,
+                )
+                .ok()?;
+            let (mut w, mut h) = (0u32, 0u32);
+            converter.GetSize(&mut w, &mut h).ok()?;
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            converter
+                .CopyPixels(std::ptr::null(), w * 4, &mut data)
+                .ok()?;
+            Some(Pixels {
+                width: w as i32,
+                height: h as i32,
+                data,
+            })
+        }
+    }
+
     /// 上部・下部の小さな文字の描画幅 (DIP)。
     pub fn measure_small(&self, s: &str) -> f32 {
         self.measure(s, TextStyle::Small, 10_000.0).0
@@ -754,6 +919,17 @@ impl Gfx {
     /// ビットマップの一部 `src` (x, y, w, h: ビットマップの画素) を `dest` へ引き伸ばして描く。
     /// `src` がビットマップの外にはみ出す分は描かない (描き先もその割合で縮める)。
     pub fn bitmap_part(&self, bmp: &ID2D1Bitmap, dest: Rect, src: (f32, f32, f32, f32)) {
+        self.bitmap_part_alpha(bmp, dest, src, 1.0);
+    }
+
+    /// [`Gfx::bitmap_part`] の不透明度付き。
+    pub fn bitmap_part_alpha(
+        &self,
+        bmp: &ID2D1Bitmap,
+        dest: Rect,
+        src: (f32, f32, f32, f32),
+        opacity: f32,
+    ) {
         let Some(t) = &self.target else { return };
         let (sx, sy, sw, sh) = src;
         if sw <= 0.0 || sh <= 0.0 {
@@ -783,7 +959,7 @@ impl Gfx {
             t.DrawBitmap(
                 bmp,
                 Some(&d.d2d()),
-                1.0,
+                opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 Some(&s),
             );
@@ -851,6 +1027,49 @@ impl Gfx {
                 .ok()?;
             t.CreateBitmapFromWicBitmap(&converter, None).ok()
         }
+    }
+}
+
+/// 同梱の時計の数字の字体 (assets/fonts/ClockDigits.ttf、Nixie One の数字だけの改変版、OFL 1.1) を
+/// メモリから読み込んだ書式。DirectWrite のメモリ上の字体 (Windows 10 1709 以降) を使う。
+fn clock_format(dwrite: &IDWriteFactory) -> Option<IDWriteTextFormat> {
+    static DATA: &[u8] = include_bytes!("../assets/fonts/ClockDigits.ttf");
+    // SAFETY: 字体の読み込みと書式の生成 (データは静的で、読み込み時に複製される)
+    unsafe {
+        let factory: IDWriteFactory5 = windows_core::Interface::cast(dwrite).ok()?;
+        let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+        factory.RegisterFontFileLoader(&loader).ok()?;
+        let file = loader
+            .CreateInMemoryFontFileReference(
+                &factory,
+                DATA.as_ptr() as *const c_void,
+                DATA.len() as u32,
+                None,
+            )
+            .ok()?;
+        let builder = factory.CreateFontSetBuilder().ok()?;
+        builder.AddFontFile(&file).ok()?;
+        let set = builder.CreateFontSet().ok()?;
+        let collection: IDWriteFontCollection1 =
+            factory.CreateFontCollectionFromFontSet(&set).ok()?;
+        let collection: IDWriteFontCollection = windows_core::Interface::cast(&collection).ok()?;
+        let format = dwrite
+            .CreateTextFormat(
+                w!("LaunchPanel Clock Digits"),
+                &collection,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                30.0,
+                w!("en-us"),
+            )
+            .ok()?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).ok()?;
+        format
+            .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR)
+            .ok()?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+        Some(format)
     }
 }
 

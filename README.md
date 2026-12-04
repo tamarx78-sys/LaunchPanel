@@ -50,6 +50,7 @@ Rust + Win32 + Direct2D / DirectWrite で作られた1MB未満の単体の実行
 | --- | --- |
 | 標準 | 角丸のボタンと落ち着いた暗い配色。ボタンの色・透過率・文字色は設定どおり |
 | Fallout 風 (緑の端末) | 黒緑の地に緑一色の等幅文字、角張った枠線、ポインターを重ねると反転表示、緑の単色アイコン、走査線入りの古い端末のような画面 |
+| Hi-Fi (アルミ) | オーディオ機器のフロントパネル風。ヘアラインのアルミの地にアクリルのキー (ポインターを重ねると縁が青白く光る)、ニキシー管風の時計、青い計器と LED バー |
 
 Fallout 風のスキンでは、ボタンの背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。背景 (画像・壁紙ぼかし・アクリル) は緑がかった暗い色を重ねて、うっすら見える程度になります。
 
@@ -128,6 +129,8 @@ cargo test --release -- --ignored --nocapture
 
 製品仕様は [docs/SPECIFICATION.md](docs/SPECIFICATION.md) にあります。
 
-## ライセンス
+## ライセンス・クレジット
 
 [MIT License](LICENSE)
+
+- Hi-Fi スキンの時計の数字は、Jovanny Lemonad 氏の字体 [Nixie One](https://fonts.google.com/specimen/Nixie+One) から数字だけを抜き出した改変版 (名前は "LaunchPanel Clock Digits") を同梱しています。SIL Open Font License 1.1 に従います ([assets/fonts/OFL.txt](assets/fonts/OFL.txt))。

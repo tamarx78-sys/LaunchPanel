@@ -266,6 +266,8 @@ pub struct App {
     monitor: Option<crate::monitor::Monitor>,
     stats: crate::monitor::Stats,
     dash: layout::Dash,
+    /// Hi-Fi スキンの情報エリアの配置
+    hifi_dash: layout::HiFiDash,
     /// 情報エリアの高さ (出さない時は 0)
     info_h: f32,
     /// オーディオ出力の切り替え (表示しない設定なら None) と、表示用の状態
@@ -345,6 +347,7 @@ impl App {
             monitor,
             stats: Default::default(),
             dash: layout::dashboard(0.0, 0),
+            hifi_dash: layout::hifi_dashboard(0.0, 1),
             info_h: 0.0,
             audio: None,
             audio_current: None,
@@ -623,7 +626,24 @@ impl App {
             return;
         }
         self.simple = simple;
+        // シンプルモードは標準のスキンで表示する (保存した設定のスキンは変えない)
+        self.apply_skin();
         self.relayout(false);
+    }
+
+    /// 表示に使うスキンを決める (シンプルモードでは標準、そうでなければ設定どおり)。
+    fn apply_skin(&self) {
+        if self.simple {
+            crate::skin::set(crate::skin::default_id());
+        } else {
+            crate::skin::set(&self.settings.skin);
+        }
+        self.invalidate();
+    }
+
+    /// Hi-Fi (アルミ) スキンで描いているか。
+    fn hifi(&self) -> bool {
+        crate::skin::palette().style == crate::skin::Style::HiFi
     }
 
     /// いま表示に使うボタンの形 (シンプルモードでは横長)。
@@ -764,10 +784,19 @@ impl App {
             self.info_h = 0.0;
             return;
         }
-        self.dash = layout::dashboard(self.width, self.stats.drive_slots);
-        let room = self.height - TOP_BAR - FOOTER;
-        self.info_h = if room - self.dash.height >= MIN_LAUNCHER_H {
+        let height = if self.hifi() {
+            // Hi-Fi: 時計・CPU・GPU (取れれば)・ドライブ (あれば) の表示窓を横に並べる
+            let windows =
+                2 + self.stats.gpu.is_some() as usize + (self.stats.drive_slots > 0) as usize;
+            self.hifi_dash = layout::hifi_dashboard(self.width, windows);
+            self.hifi_dash.height
+        } else {
+            self.dash = layout::dashboard(self.width, self.stats.drive_slots);
             self.dash.height
+        };
+        let room = self.height - TOP_BAR - FOOTER;
+        self.info_h = if room - height >= MIN_LAUNCHER_H {
+            height
         } else {
             0.0
         };
@@ -1706,7 +1735,7 @@ impl App {
             Some(new) => self.apply_settings(new),
             // キャンセル: 試し表示した影・背景・スキンを保存済みの値へ戻す
             None => {
-                crate::skin::set(&self.settings.skin);
+                self.apply_skin();
                 self.preview_look = None;
                 self.apply_look();
                 self.apply_shadow();
@@ -1760,7 +1789,7 @@ impl App {
                 );
             }
         }
-        crate::skin::set(&self.settings.skin);
+        self.apply_skin();
         self.preview_look = None;
         self.apply_look();
         self.apply_shadow();
@@ -1904,8 +1933,21 @@ impl App {
 
         let look = self.look();
         let full = Rect::new(0.0, 0.0, self.width, self.height);
+        let hifi = self.hifi();
         self.gfx.begin(self.backdrop.clear_color());
-        self.backdrop.draw(&self.gfx, self.hwnd, &look, full);
+        if hifi {
+            // Hi-Fi: 背景の設定によらずアルミの地と上下の帯
+            crate::hifi::backdrop(&self.gfx, full);
+            crate::hifi::chrome(
+                &self.gfx,
+                self.width,
+                self.height,
+                TOP_BAR + self.info_h,
+                self.height - FOOTER,
+            );
+        } else {
+            self.backdrop.draw(&self.gfx, self.hwnd, &look, full);
+        }
         let gfx = &self.gfx;
         let skin = crate::skin::palette();
         let overlay_text = skin.overlay_text;
@@ -1915,18 +1957,32 @@ impl App {
         let status =
             layout::status_text(self.width as f64, self.height as f64, self.column_count());
         let sw = gfx.measure_small(&status) + 16.0;
-        crate::ui::pill(gfx, Rect::new(8.0, 8.0, sw, 24.0), false);
-        gfx.text(
-            &status,
-            Rect::new(8.0, 8.0, sw, 24.0),
-            overlay_text,
-            TextStyle::Small,
-        );
+        if hifi {
+            crate::hifi::status_text(gfx, Rect::new(8.0, 8.0, sw, 24.0), &status);
+        } else {
+            crate::ui::pill(gfx, Rect::new(8.0, 8.0, sw, 24.0), false);
+            gfx.text(
+                &status,
+                Rect::new(8.0, 8.0, sw, 24.0),
+                overlay_text,
+                TextStyle::Small,
+            );
+        }
+        // Hi-Fi の丸ボタンの記号は暗い色
+        let glyph_color = if hifi {
+            crate::hifi::GLYPH
+        } else {
+            overlay_text
+        };
         for (rect, hit, glyph) in [
             (self.gear_rect(), Hit::Gear, "\u{E713}"),
             (self.pin_rect(), Hit::Pin, ""),
         ] {
-            crate::ui::pill(gfx, rect, self.hover == hit);
+            if hifi {
+                crate::hifi::round_button(gfx, rect, self.hover == hit);
+            } else {
+                crate::ui::pill(gfx, rect, self.hover == hit);
+            }
             if hit == Hit::Pin {
                 // 未固定は傾いたピン、固定は直立したピン (色だけに頼らず向きで状態を示す)
                 let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
@@ -1936,12 +1992,12 @@ impl App {
                 gfx.text(
                     if self.pinned { "\u{E840}" } else { "\u{E718}" },
                     rect,
-                    overlay_text,
+                    glyph_color,
                     TextStyle::Glyph,
                 );
                 gfx.reset_transform();
             } else {
-                gfx.text(glyph, rect, overlay_text, TextStyle::Glyph);
+                gfx.text(glyph, rect, glyph_color, TextStyle::Glyph);
             }
         }
 
@@ -1949,7 +2005,11 @@ impl App {
         if self.info_h > 0.0 {
             // SAFETY: 出力専用の呼び出し
             let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            crate::dashboard::draw(gfx, self.info_rect(), &self.dash, &self.stats, &now);
+            if hifi {
+                crate::hifi::dashboard(gfx, self.info_rect(), &self.hifi_dash, &self.stats, &now);
+            } else {
+                crate::dashboard::draw(gfx, self.info_rect(), &self.dash, &self.stats, &now);
+            }
         }
 
         // アイテム
@@ -2055,6 +2115,18 @@ impl App {
         let gfx = &self.gfx;
         let skin = crate::skin::palette();
         let (prev, next, dots) = self.pager_parts();
+        if self.hifi() {
+            // Hi-Fi: 矢印と点を彫り込んだくぼみに収める
+            crate::hifi::pager_well(
+                gfx,
+                Rect::new(
+                    prev.x - 2.0,
+                    prev.y - 1.0,
+                    next.x + next.w - prev.x + 4.0,
+                    prev.h + 2.0,
+                ),
+            );
+        }
         for (r, hit, glyph, enabled) in [
             (prev, Hit::PagePrev, "\u{E76B}", self.page > 0),
             (next, Hit::PageNext, "\u{E76C}", self.page + 1 < self.pages),

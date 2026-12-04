@@ -279,6 +279,53 @@ pub fn dash_drive_row_h(d: &Dash) -> f32 {
     (d.drives.3 / d.drive_rows as f32).clamp(DASH_DRIVE_ROW_MIN, DASH_DRIVE_ROW_MAX)
 }
 
+/// Hi-Fi スキンの情報エリア: 表示窓 (時計・CPU・GPU・ドライブ) を同じ大きさで横に並べる。
+/// 1 つの窓の幅が足りなければ 2 列 (さらに狭ければ 1 列) にして段を増やす。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HiFiDash {
+    pub cols: usize,
+    pub rows: usize,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub height: f32,
+}
+
+const HIFI_PAD_X: f32 = 12.0;
+const HIFI_GAP: f32 = 10.0;
+const HIFI_TOP: f32 = 6.0;
+const HIFI_BOTTOM: f32 = 12.0;
+const HIFI_WIN_H: f32 = 70.0;
+const HIFI_WIN_MIN_W: f32 = 108.0;
+
+pub fn hifi_dashboard(width: f32, windows: usize) -> HiFiDash {
+    let windows = windows.max(1);
+    let inner = (width - HIFI_PAD_X * 2.0).max(1.0);
+    let fit = |cols: usize| (inner - HIFI_GAP * (cols - 1) as f32) / cols as f32;
+    let cols = (1..=windows)
+        .rev()
+        .find(|&c| fit(c) >= HIFI_WIN_MIN_W)
+        .unwrap_or(1);
+    let rows = windows.div_ceil(cols);
+    HiFiDash {
+        cols,
+        rows,
+        win_w: fit(cols),
+        win_h: HIFI_WIN_H,
+        height: HIFI_TOP + rows as f32 * HIFI_WIN_H + (rows - 1) as f32 * HIFI_GAP + HIFI_BOTTOM,
+    }
+}
+
+impl HiFiDash {
+    /// `i` 番目の表示窓の左上 (情報エリアの左上から。左上から行ごとに並べる)。
+    pub fn window_origin(&self, i: usize) -> (f32, f32) {
+        let (c, r) = (i % self.cols, i / self.cols);
+        (
+            HIFI_PAD_X + c as f32 * (self.win_w + HIFI_GAP),
+            HIFI_TOP + r as f32 * (self.win_h + HIFI_GAP),
+        )
+    }
+}
+
 /// 上部表示用の文字列 `幅×高さ N列`。
 pub fn status_text(width: f64, height: f64, columns: usize) -> String {
     format!("{}×{} {}列", width.round(), height.round(), columns)
@@ -409,6 +456,19 @@ mod tests {
         let d = dashboard(234.0, 2);
         assert!(d.meters.1 > d.clock.1);
         assert!(d.drives.0 + d.drives.2 <= 234.0);
+    }
+
+    #[test]
+    fn hifi_dashboard_rows() {
+        // 4 つの窓が 1 段に並ぶ幅
+        let d = hifi_dashboard(568.0, 4);
+        assert_eq!((d.cols, d.rows), (4, 1));
+        assert_eq!(d.height, 6.0 + 70.0 + 12.0);
+        // 狭いと 2 列 × 2 段、さらに狭いと 1 列
+        let d = hifi_dashboard(300.0, 4);
+        assert_eq!((d.cols, d.rows), (2, 2));
+        assert_eq!(hifi_dashboard(120.0, 3).cols, 1);
+        assert!(hifi_dashboard(568.0, 3).win_w > hifi_dashboard(568.0, 4).win_w);
     }
 
     #[test]

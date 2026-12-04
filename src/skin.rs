@@ -25,6 +25,8 @@ pub enum Style {
     Modern,
     /// 角張った枠線・反転表示の強調・走査線など、古い端末の画面のような描き方
     Terminal,
+    /// ヘアラインのアルミの地、アクリルのキー、ニキシー管の時計、青い計器の、オーディオ機器のような描き方
+    HiFi,
 }
 
 /// スキン1つ分の配色と描き方。
@@ -163,8 +165,29 @@ pub const FALLOUT: Palette = Palette {
     meter_alert: rgb(0xFF, 0x9A, 0x3C),
 };
 
+/// ヘアラインのアルミの地に、アクリルのキー・ニキシー管の時計・青い計器を並べたオーディオ機器風。
+/// 設定画面などのダイアログは標準と同じ配色にする。
+pub const HIFI: Palette = Palette {
+    style: Style::HiFi,
+    display_fonts: &["Bahnschrift", "Segoe UI"],
+    solid: rgb(0x6E, 0x70, 0x74),
+    tint: rgb(0x14, 0x15, 0x18),
+    backdrop_overlay: None,
+    pill: Color::rgba(0x14, 0x15, 0x18, 0xC8),
+    pill_hover: Color::rgba(0x3A, 0x3C, 0x44, 0xE8),
+    overlay_text: rgb(0xE6, 0xE8, 0xEE),
+    scrollbar: Color::rgba(0xFF, 0xFF, 0xFF, 0x60),
+    icon_tint: None,
+    scanlines: 0.0,
+    // マッキントッシュのメーターのような青白さ
+    meter: rgb(0xA8, 0xD4, 0xFF),
+    meter_warn: rgb(0xFF, 0xAA, 0x50),
+    meter_alert: rgb(0xFF, 0x5C, 0x4D),
+    ..STANDARD
+};
+
 /// 選べるスキンの一覧。先頭が既定。
-pub static SKINS: [Skin; 2] = [
+pub static SKINS: [Skin; 3] = [
     Skin {
         id: "standard",
         name: "標準",
@@ -174,6 +197,11 @@ pub static SKINS: [Skin; 2] = [
         id: "fallout",
         name: "Fallout 風 (緑の端末)",
         palette: FALLOUT,
+    },
+    Skin {
+        id: "hifi",
+        name: "Hi-Fi (アルミ)",
+        palette: HIFI,
     },
 ];
 
