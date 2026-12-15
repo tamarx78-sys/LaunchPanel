@@ -266,16 +266,15 @@ impl App {
             ButtonShape::Wide => crate::ui::item_button,
             ButtonShape::Square => crate::ui::item_tile,
         };
-        draw(
-            &self.gfx,
-            r,
-            &e.item.name,
+        let face = crate::ui::ItemFace {
+            name: &e.item.name,
             icon,
-            &self.settings.item_button,
-            e.item.color,
+            settings: &self.settings.item_button,
+            color: e.item.color,
             hovered,
             opacity,
-        );
+        };
+        draw(&self.gfx, r, &face);
     }
 
     /// レンダーターゲットの世代が変わったビットマップを作り直す。

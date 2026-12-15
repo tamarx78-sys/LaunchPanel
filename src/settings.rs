@@ -1479,16 +1479,16 @@ impl SettingsDialog {
         } else {
             ui::item_button
         };
-        draw(
-            gfx,
-            button,
-            &format!("プレビュー ({})", crate::config::color_label(color)),
-            self.icon_bitmap.as_ref().map(|(_, b)| b),
-            &self.draft.item_button,
+        let name = format!("プレビュー ({})", crate::config::color_label(color));
+        let face = ui::ItemFace {
+            name: &name,
+            icon: self.icon_bitmap.as_ref().map(|(_, b)| b),
+            settings: &self.draft.item_button,
             color,
             hovered,
-            1.0,
-        );
+            opacity: 1.0,
+        };
+        draw(gfx, button, &face);
         gfx.pop_clip();
         gfx.stroke_round(r, ui::rad(8.0), ui::pal().border, 1.0);
     }
