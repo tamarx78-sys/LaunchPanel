@@ -171,25 +171,27 @@ impl App {
     /// ホイール 1 ノッチで 1 ページ送る。`forward` が正なら次のページ (下・右回し)。
     /// 細かい量で届く入力 (タッチパッド) は 1 ノッチ分たまってから送り、送った直後の入力は捨てる。
     pub(super) fn on_wheel(&mut self, forward: i32) {
-        if self.pager.pages <= 1 || self.drag.is_some() || self.swipe.is_some() {
+        if self.pager.pages <= 1 || self.pointer.drag.is_some() || self.pointer.swipe.is_some() {
             return;
         }
-        if self.last_flip.elapsed() < WHEEL_COOLDOWN {
-            self.wheel_acc = 0;
+        if self.pointer.last_flip.elapsed() < WHEEL_COOLDOWN {
+            self.pointer.wheel_acc = 0;
             return;
         }
-        self.wheel_acc += forward;
-        if self.wheel_acc.abs() >= 120 {
-            let step = self.wheel_acc.signum() as isize;
-            self.wheel_acc = 0;
-            self.last_flip = Instant::now();
+        self.pointer.wheel_acc += forward;
+        if self.pointer.wheel_acc.abs() >= 120 {
+            let step = self.pointer.wheel_acc.signum() as isize;
+            self.pointer.wheel_acc = 0;
+            self.pointer.last_flip = Instant::now();
             self.go_page(self.pager.page as isize + step);
         }
     }
 
     pub(super) fn update_swipe(&mut self, x: f32) {
         let max = self.pager.page_x(self.pager.pages - 1);
-        let Some(s) = &mut self.swipe else { return };
+        let Some(s) = &mut self.pointer.swipe else {
+            return;
+        };
         let dx = x - s.start_x;
         if !s.moved && dx.abs() < DRAG_THRESHOLD {
             return;
@@ -209,7 +211,9 @@ impl App {
 
     /// 指を離した時、十分動かしたか素早く払っていれば隣のページへ、そうでなければ元のページへ戻す。
     pub(super) fn finish_swipe(&mut self, x: f32) {
-        let Some(s) = self.swipe.take() else { return };
+        let Some(s) = self.pointer.swipe.take() else {
+            return;
+        };
         if !s.moved {
             return;
         }
@@ -249,7 +253,7 @@ impl App {
                 self.pager.page + 1 < self.pager.pages,
             ),
         ] {
-            if self.hover == hit && enabled {
+            if self.pointer.hover == hit && enabled {
                 crate::ui::pill(gfx, r, true);
             }
             let color = if enabled {
@@ -263,7 +267,7 @@ impl App {
             Some(dots) => {
                 for (i, r) in dots.iter().enumerate() {
                     let current = i == self.pager.page;
-                    let d = if current || self.hover == Hit::PageDot(i) {
+                    let d = if current || self.pointer.hover == Hit::PageDot(i) {
                         7.0
                     } else {
                         5.0

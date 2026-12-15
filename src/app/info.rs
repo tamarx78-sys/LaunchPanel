@@ -102,7 +102,7 @@ impl App {
             return;
         }
         if self.info.refresh() {
-            self.relayout(self.drag.is_some());
+            self.relayout(self.pointer.drag.is_some());
         }
         // SAFETY: 出力専用の呼び出し
         let ms = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMilliseconds;

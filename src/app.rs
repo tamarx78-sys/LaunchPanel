@@ -10,6 +10,9 @@
 //! - [`focus`] — 前面化のやり直しと自動非表示
 //! - [`info`] — 上部の情報エリア
 //! - [`output`] — 下部のオーディオ出力の切り替え
+//! - [`pointer`](mod@pointer) — マウス (タッチ) 操作の振り分けと途中経過
+//! - [`drag`] — ドラッグでの並び替え
+//! - [`resize`] — 端を掴んだリサイズ
 
 use std::time::{Duration, Instant};
 
@@ -41,15 +44,19 @@ use crate::render::{CachedBitmap, Gfx, Rect, TextStyle};
 use crate::services::IconLoader;
 use crate::{items, layout};
 
+mod drag;
 mod focus;
 mod info;
 mod output;
 mod pager;
+mod pointer;
+mod resize;
 
 use focus::Focus;
 use info::InfoArea;
 use output::OutputSwitch;
-use pager::{Pager, Swipe};
+use pager::Pager;
+use pointer::Pointer;
 
 // ───────────── 定数 ─────────────
 
@@ -70,7 +77,6 @@ const TIMER_WATCH: usize = 3;
 const TIMER_RETRY: usize = 4;
 /// ドラッグ中にアイテム領域の左右端で止まった時のページ送り
 const TIMER_DWELL: usize = 5;
-const DWELL_MS: u32 = 450;
 /// 情報エリアの更新 (表示中だけ、毎秒ちょうどに)
 const TIMER_CLOCK: usize = 6;
 const WATCH_INTERVAL_MS: u32 = 500;
@@ -86,8 +92,6 @@ const TILE_PAD: f32 = 4.0;
 const EDGE: f32 = 6.0;
 const CORNER: f32 = 28.0;
 const DRAG_THRESHOLD: f32 = 6.0;
-/// ドラッグ中にページを送るアイテム領域の左右端の幅
-const DWELL_MARGIN: f32 = 24.0;
 /// ページ切替 (矢印・ページの点) の帯の高さ。複数ページの時だけアイテム領域の下に置く
 const PAGER_H: f32 = 24.0;
 /// 位置とスクロールのアニメーションの時定数 (秒)。約 4 倍の時間でほぼ収束する
@@ -135,20 +139,6 @@ enum Hit {
     PageDot(usize),
 }
 
-struct Press {
-    id: u64,
-    start: (f32, f32),
-    /// ボタン内で掴んだ位置
-    grab: (f32, f32),
-}
-
-struct Drag {
-    id: u64,
-    order: Vec<u64>,
-    pointer: (f32, f32),
-    grab: (f32, f32),
-}
-
 /// 1 マスの寸法 (ボタンの形と列幅で決まる)。
 #[derive(Clone, Copy)]
 struct Cell {
@@ -185,12 +175,6 @@ impl Cell {
     }
 }
 
-struct ResizeOp {
-    dir: u8,
-    cursor: POINT,
-    rect: RECT,
-}
-
 pub struct App {
     hwnd: HWND,
     store: Store,
@@ -211,19 +195,11 @@ pub struct App {
     cell: Cell,
     /// ページの並びと表示中の横位置
     pager: Pager,
-    swipe: Option<Swipe>,
-    wheel_acc: i32,
-    last_flip: Instant,
-    /// ドラッグ中に止まっている端 (-1 = 左、1 = 右、0 = なし)
-    dwell: i32,
     animate_moves: bool,
     last_frame: Instant,
 
-    hover: Hit,
-    tracking_leave: bool,
-    press: Option<Press>,
-    drag: Option<Drag>,
-    resize: Option<ResizeOp>,
+    /// マウス (タッチ) 操作の途中経過
+    pointer: Pointer,
 
     pinned: bool,
     modal: u32,
@@ -276,17 +252,9 @@ impl App {
             slots: Vec::new(),
             cell: Cell::WIDE,
             pager: Pager::default(),
-            swipe: None,
-            wheel_acc: 0,
-            last_flip: Instant::now(),
-            dwell: 0,
             animate_moves: false,
             last_frame: Instant::now(),
-            hover: Hit::None,
-            tracking_leave: false,
-            press: None,
-            drag: None,
-            resize: None,
+            pointer: Pointer::default(),
             pinned: false,
             modal: 0,
             settings_open: false,
@@ -552,7 +520,7 @@ impl App {
 
     /// 自動非表示しない状態 (ピン留め中・ダイアログやメニューの表示中・リサイズ中・終了処理中)。
     fn keeps_shown(&self) -> bool {
-        self.pinned || self.exiting || self.modal > 0 || self.resize.is_some()
+        self.pinned || self.exiting || self.modal > 0 || self.pointer.resize.is_some()
     }
 
     fn set_timer(&self, id: usize, ms: u32) {
@@ -618,7 +586,7 @@ impl App {
             return;
         }
         self.update_dash();
-        let order: Vec<u64> = match &self.drag {
+        let order: Vec<u64> = match &self.pointer.drag {
             Some(d) => d.order.clone(),
             None => self.entries.iter().map(|e| e.id).collect(),
         };
@@ -651,7 +619,7 @@ impl App {
             }
             self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
         }
-        if self.swipe.as_ref().is_none_or(|s| !s.moved) {
+        if self.pointer.swipe.as_ref().is_none_or(|s| !s.moved) {
             self.pager.view_target = self.pager.page_x(self.pager.page);
         }
         if !animate {
@@ -745,175 +713,6 @@ impl App {
     }
 
     // ───────────── 入力 ─────────────
-
-    fn on_mouse_move(&mut self, x: f32, y: f32) {
-        if self.resize.is_some() {
-            self.update_resize();
-            return;
-        }
-        if self.swipe.is_some() {
-            self.update_swipe(x);
-            return;
-        }
-        if let Some(p) = &self.press
-            && self.drag.is_none()
-            && ((x - p.start.0).abs() >= DRAG_THRESHOLD || (y - p.start.1).abs() >= DRAG_THRESHOLD)
-        {
-            self.drag = Some(Drag {
-                id: p.id,
-                order: self.entries.iter().map(|e| e.id).collect(),
-                pointer: (x, y),
-                grab: p.grab,
-            });
-            self.hover = Hit::None;
-        }
-        if self.drag.is_some() {
-            self.update_drag(x, y);
-            return;
-        }
-
-        if !self.tracking_leave {
-            self.tracking_leave = window::track_leave(self.hwnd);
-        }
-        let hit = match self.hit(x, y) {
-            h @ (Hit::Item(_)
-            | Hit::Gear
-            | Hit::Pin
-            | Hit::PagePrev
-            | Hit::PageNext
-            | Hit::PageDot(_)
-            | Hit::Audio(_)
-            | Hit::AudioSetup) => h,
-            _ => Hit::None,
-        };
-        if hit != self.hover {
-            self.hover = hit;
-            self.invalidate();
-        }
-    }
-
-    fn on_left_down(&mut self, x: f32, y: f32) {
-        match self.hit(x, y) {
-            Hit::Resize(dir) => {
-                let mut cursor = POINT::default();
-                let mut rect = RECT::default();
-                // SAFETY: カーソル位置と自分のウィンドウ矩形の取得、マウスキャプチャ
-                unsafe {
-                    let _ = GetCursorPos(&mut cursor);
-                    let _ = GetWindowRect(self.hwnd, &mut rect);
-                    SetCapture(self.hwnd);
-                }
-                self.resize = Some(ResizeOp { dir, cursor, rect });
-            }
-            Hit::Caption => {
-                // システムの移動ループに任せる (滑らかで、モニターをまたいでも DPI が正しく扱われる)
-                // SAFETY: 自分のウィンドウへのメッセージ送信
-                unsafe {
-                    let _ = ReleaseCapture();
-                    SendMessageW(
-                        self.hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(0)),
-                    );
-                }
-            }
-            Hit::Item(id) => {
-                let Some(e) = self.entry(id) else { return };
-                let grab = (
-                    x - (e.pos.0 - self.pager.view_x),
-                    y - (self.items_top() + e.pos.1),
-                );
-                self.press = Some(Press {
-                    id,
-                    start: (x, y),
-                    grab,
-                });
-                // SAFETY: マウスキャプチャ
-                unsafe { SetCapture(self.hwnd) };
-            }
-            Hit::Background | Hit::Info if self.pager.pages > 1 => {
-                self.swipe = Some(Swipe {
-                    start_x: x,
-                    start_view: self.pager.view_x,
-                    started: Instant::now(),
-                    moved: false,
-                });
-                // SAFETY: マウスキャプチャ
-                unsafe { SetCapture(self.hwnd) };
-            }
-            _ => {}
-        }
-    }
-
-    fn on_left_up(&mut self, x: f32, y: f32) {
-        if let Some(op) = self.resize.take() {
-            // SAFETY: キャプチャ解放
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            self.finish_resize(op.dir);
-            return;
-        }
-        if self.drag.is_some() {
-            self.finish_drag();
-            // SAFETY: キャプチャ解放
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            return;
-        }
-        if self.swipe.is_some() {
-            self.finish_swipe(x);
-            // SAFETY: キャプチャ解放
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            return;
-        }
-        if let Some(p) = self.press.take() {
-            // SAFETY: キャプチャ解放
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            if self.hit(x, y) == Hit::Item(p.id)
-                && let Some(e) = self.entry(p.id)
-            {
-                let path = e.item.path.clone();
-                let name = e.item.name.clone();
-                if !crate::services::launch(self.hwnd, &path) {
-                    self.show_footer(&format!("起動できません: {name}"));
-                }
-            }
-            return;
-        }
-        match self.hit(x, y) {
-            Hit::Pin => {
-                self.pinned = !self.pinned;
-                self.invalidate();
-            }
-            Hit::Gear | Hit::AudioSetup => self.open_settings(),
-            Hit::Audio(i) => self.switch_audio(i),
-            Hit::PagePrev => self.go_page(self.pager.page as isize - 1),
-            Hit::PageNext => self.go_page(self.pager.page as isize + 1),
-            Hit::PageDot(i) => self.go_page(i as isize),
-            _ => {}
-        }
-    }
-
-    /// キャプチャを失った (別ウィンドウの割込みなど) 場合は、操作をその時点で終える。
-    fn on_capture_lost(&mut self) {
-        if let Some(op) = self.resize.take() {
-            self.finish_resize(op.dir);
-        }
-        if self.drag.is_some() {
-            self.finish_drag();
-        }
-        if self.swipe.take().is_some() {
-            self.go_page(self.pager.page as isize);
-        }
-        self.press = None;
-    }
 
     fn on_right_up(&mut self, x: f32, y: f32) {
         let Hit::Item(id) = self.hit(x, y) else {
@@ -1049,165 +848,6 @@ impl App {
         self.relayout(false);
         // 追加したアイテムが見えるページへ
         self.go_page_of(before);
-    }
-
-    // ───────────── ドラッグ並び替え ─────────────
-
-    fn update_drag(&mut self, x: f32, y: f32) {
-        let area = self.item_area();
-        let Some(drag) = &mut self.drag else { return };
-        drag.pointer = (x, y);
-
-        // アイテム領域の左右端でしばらく止まると隣のページへ送る
-        let edge = if self.pager.pages <= 1 || y < area.y || y >= area.y + area.h {
-            0
-        } else if x < area.x + DWELL_MARGIN {
-            -1
-        } else if x >= area.x + area.w - DWELL_MARGIN {
-            1
-        } else {
-            0
-        };
-        if edge != self.dwell {
-            self.dwell = edge;
-            if edge == 0 {
-                self.kill_timer(TIMER_DWELL);
-            } else {
-                self.set_timer(TIMER_DWELL, DWELL_MS);
-            }
-        }
-
-        // 対象ボタンの上半分なら前、下半分なら後へ挿入 (スライド中も行き先のページで判定する)
-        if !area.contains(x, y) {
-            self.invalidate();
-            return;
-        }
-        let (cx, cy) = (x + self.pager.view_target, y - self.items_top());
-        if let Some(&(target, slot)) = self.slots.iter().find(|(_, r)| r.contains(cx, cy)) {
-            let drag = self.drag.as_mut().unwrap();
-            if target != drag.id {
-                let after = cy >= slot.y + slot.h / 2.0;
-                let order = items::reorder(&drag.order, drag.id, target, after);
-                if order != drag.order {
-                    drag.order = order;
-                    self.relayout(true);
-                }
-            }
-        }
-        self.invalidate();
-    }
-
-    /// ドラッグ中に左右端で止まっていたら隣のページへ送り、止まり続ける間は繰り返す。
-    fn on_dwell(&mut self) {
-        let Some(pointer) = self.drag.as_ref().map(|d| d.pointer) else {
-            self.dwell = 0;
-            return;
-        };
-        let target = self.pager.page as isize + self.dwell as isize;
-        if self.dwell == 0 || target < 0 || target >= self.pager.pages as isize {
-            return;
-        }
-        self.go_page(target);
-        self.set_timer(TIMER_DWELL, DWELL_MS);
-        self.update_drag(pointer.0, pointer.1);
-    }
-
-    /// 左ボタンを離した時点の順序を確定して保存する。掴んでいたボタンは
-    /// 追従表示の位置から新しい場所へ滑らかに収まる。
-    fn finish_drag(&mut self) {
-        let Some(drag) = self.drag.take() else { return };
-        self.press = None;
-        self.dwell = 0;
-        self.kill_timer(TIMER_DWELL);
-        let changed = drag.order != self.entries.iter().map(|e| e.id).collect::<Vec<_>>();
-        let floating = (
-            drag.pointer.0 - drag.grab.0 + self.pager.view_x,
-            drag.pointer.1 - drag.grab.1 - self.items_top(),
-        );
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == drag.id) {
-            e.pos = floating;
-        }
-        if changed {
-            self.entries.sort_by_key(|e| {
-                drag.order
-                    .iter()
-                    .position(|&id| id == e.id)
-                    .unwrap_or(usize::MAX)
-            });
-            self.save();
-        }
-        self.relayout(true);
-    }
-
-    // ───────────── リサイズ ─────────────
-
-    fn update_resize(&mut self) {
-        let Some(op) = &self.resize else { return };
-        let mut cursor = POINT::default();
-        // SAFETY: カーソル位置の取得
-        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
-            return;
-        }
-        let (dx, dy) = (cursor.x - op.cursor.x, cursor.y - op.cursor.y);
-        let min = (MIN_INNER_SIZE as f32 * self.scale()).ceil() as i32;
-        let r = op.rect;
-        let (mut x, mut y, mut w, mut h) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
-        if op.dir & DIR_LEFT != 0 {
-            w = (r.right - r.left - dx).max(min);
-            x = r.right - w;
-        } else if op.dir & DIR_RIGHT != 0 {
-            w = (r.right - r.left + dx).max(min);
-        }
-        if op.dir & DIR_TOP != 0 {
-            h = (r.bottom - r.top - dy).max(min);
-            y = r.bottom - h;
-        } else if op.dir & DIR_BOTTOM != 0 {
-            h = (r.bottom - r.top + dy).max(min);
-        }
-        // SAFETY: 自分のウィンドウの移動・リサイズ (WM_SIZE で再レイアウトと描画が行われる)
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        self.paint();
-    }
-
-    /// 利用者のリサイズ完了時だけ、幅を列単位へスナップして内側サイズを保存する。
-    fn finish_resize(&mut self, dir: u8) {
-        let scale = self.scale() as f64;
-        let mut rc = RECT::default();
-        // SAFETY: 自分のウィンドウ矩形の取得
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut rc);
-        }
-        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        let column = self.column_width();
-        let columns = layout::column_count(w as f64 / scale, column, self.entries.len());
-        let target_dip = layout::snapped_width(columns, column);
-        let target_px = (target_dip * scale).round() as i32;
-        if target_px != w {
-            // 左辺で操作した場合は右端を固定してスナップする
-            let x = if dir & DIR_LEFT != 0 {
-                rc.right - target_px
-            } else {
-                rc.left
-            };
-            // SAFETY: 自分のウィンドウのリサイズ
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    x,
-                    rc.top,
-                    target_px,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
-        self.settings.window.inner_width = Some(target_dip);
-        self.settings.window.inner_height =
-            Some(((h as f64 / scale) * 100.0).round() / 100.0).map(|v| v.max(MIN_INNER_SIZE));
-        self.save();
     }
 
     // ───────────── 編集ダイアログ ─────────────
@@ -1429,12 +1069,12 @@ impl App {
                     e.pos = e.target;
                 }
             }
-            if !moving && self.drag.is_none() {
+            if !moving && self.pointer.drag.is_none() {
                 self.animate_moves = false;
             }
         }
         let sliding = self.pager.step(dt);
-        moving || sliding || self.drag.is_some()
+        moving || sliding || self.pointer.drag.is_some()
     }
 
     pub fn paint(&mut self) {
@@ -1492,9 +1132,9 @@ impl App {
             (self.pin_rect(), Hit::Pin, ""),
         ] {
             if hifi {
-                crate::hifi::round_button(gfx, rect, self.hover == hit);
+                crate::hifi::round_button(gfx, rect, self.pointer.hover == hit);
             } else {
-                crate::ui::pill(gfx, rect, self.hover == hit);
+                crate::ui::pill(gfx, rect, self.pointer.hover == hit);
             }
             if hit == Hit::Pin {
                 // 未固定は傾いたピン、固定は直立したピン (色だけに頼らず向きで状態を示す)
@@ -1540,7 +1180,7 @@ impl App {
         // アイテム
         let area = self.item_area();
         gfx.push_clip(area);
-        let dragging = self.drag.as_ref().map(|d| d.id);
+        let dragging = self.pointer.drag.as_ref().map(|d| d.id);
         for e in &self.entries {
             let r = Rect::new(
                 e.pos.0 - self.pager.view_x,
@@ -1552,7 +1192,7 @@ impl App {
                 continue;
             }
             let faded = dragging == Some(e.id);
-            let hovered = self.hover == Hit::Item(e.id) && !faded;
+            let hovered = self.pointer.hover == Hit::Item(e.id) && !faded;
             self.draw_button(e, r, hovered, if faded { 0.35 } else { 1.0 });
         }
         gfx.pop_clip();
@@ -1590,7 +1230,7 @@ impl App {
                         name,
                         current,
                         available,
-                        hovered: self.hover == *hit,
+                        hovered: self.pointer.hover == *hit,
                     }
                 })
                 .collect();
@@ -1616,7 +1256,7 @@ impl App {
         }
 
         // ドラッグ中のボタン (掴んだ位置関係を保ってカーソルへ追従)
-        if let Some(d) = &self.drag
+        if let Some(d) = &self.pointer.drag
             && let Some(e) = self.entry(d.id)
         {
             let r = Rect::new(
@@ -1707,7 +1347,7 @@ impl App {
                 let s = self.scale();
                 self.width = w as f32 / s;
                 self.height = h as f32 / s;
-                self.relayout(self.drag.is_some());
+                self.relayout(self.pointer.drag.is_some());
             }
             WM_DPICHANGED => {
                 self.gfx.set_dpi((wparam.0 & 0xFFFF) as u32);
@@ -1716,10 +1356,11 @@ impl App {
             }
             WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
                 let (x, y) = window::cursor(self.hwnd);
-                let cursor = if self.drag.is_some() {
+                let cursor = if self.pointer.drag.is_some() {
                     IDC_SIZEALL
                 } else {
                     match self
+                        .pointer
                         .resize
                         .as_ref()
                         .map(|r| r.dir)
@@ -1745,9 +1386,9 @@ impl App {
                 self.on_mouse_move(x, y);
             }
             WM_MOUSELEAVE => {
-                self.tracking_leave = false;
-                if self.hover != Hit::None {
-                    self.hover = Hit::None;
+                self.pointer.tracking_leave = false;
+                if self.pointer.hover != Hit::None {
+                    self.pointer.hover = Hit::None;
                     self.invalidate();
                 }
             }

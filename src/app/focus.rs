@@ -97,8 +97,8 @@ impl App {
             return;
         }
         if self.keeps_shown()
-            || self.press.is_some()
-            || self.drag.is_some()
+            || self.pointer.press.is_some()
+            || self.pointer.drag.is_some()
             || self.focus.reclaim_focus
             || self.focus.shown_at.elapsed() < RESTORE_GRACE * 2
         {
