@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{BUTTON_COLORS, Item, ItemButtonSettings, Rgb};
-use crate::dialog::{self, Dialog, Surface};
+use crate::dialog::{self, Dialog, FOOTER, Surface};
 use crate::droptarget::{self, DROP_DONE, DROP_ENTER, DROP_LEAVE, WM_APP_DROP};
 use crate::platform::icon::{self, Pixels};
 use crate::platform::window;
@@ -25,7 +25,6 @@ use crate::ui::{self, State};
 pub const WM_APP_EDIT: u32 = WM_APP + 15;
 
 const MARGIN: f32 = 24.0;
-const FOOTER: f32 = 60.0;
 const NAME_FRAME: Rect = Rect::new(MARGIN, 46.0, 0.0, 36.0);
 const PATH_BOX_Y: f32 = 146.0;
 const PATH_BOX_H: f32 = 68.0;
@@ -151,7 +150,7 @@ impl EditDialog {
     }
 
     fn controls(&self) -> Vec<(T, Rect)> {
-        let y = self.surface.height - FOOTER + (FOOTER - 32.0) / 2.0;
+        let y = self.surface.footer_button_y(32.0);
         let mut v = vec![
             (T::File, Rect::new(MARGIN, BUTTONS_Y, 120.0, 30.0)),
             (T::Folder, Rect::new(MARGIN + 128.0, BUTTONS_Y, 120.0, 30.0)),
@@ -395,15 +394,7 @@ impl EditDialog {
 
     /// 操作部品: ファイル・フォルダーの選択、色見本 (選んでいる色は輪と印)、下部の帯の保存・キャンセル。
     fn draw_controls(&self, gfx: &Gfx) {
-        gfx.fill_rect(
-            Rect::new(
-                0.0,
-                self.surface.height - FOOTER,
-                self.surface.width,
-                FOOTER,
-            ),
-            ui::pal().panel,
-        );
+        self.surface.fill_footer(gfx);
         for (t, r) in self.controls() {
             let st = State {
                 hover: self.hover == Some(t),

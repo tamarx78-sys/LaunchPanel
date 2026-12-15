@@ -23,7 +23,7 @@ use windows::core::w;
 use crate::appearance::Look;
 use crate::color::{self, Hsv};
 use crate::config::{BUTTON_COLORS, Backdrop, ButtonShape, ItemButtonSettings, Rgb, Settings};
-use crate::dialog::{self, Dialog, Surface};
+use crate::dialog::{self, Dialog, FOOTER, Surface};
 
 mod picker;
 use crate::platform::icon::Pixels;
@@ -43,7 +43,6 @@ const MAX_IMAGE: u32 = 2000;
 const MARGIN: f32 = 24.0;
 const ROW: f32 = 44.0;
 const CTRL_H: f32 = 30.0;
-const FOOTER: f32 = 60.0;
 /// 出力先の表示名の入力欄の子ウィンドウ ID (A・B の順)
 const NAME_EDIT_ID: usize = 200;
 /// 出力先の選択メニューの「選択しない」のコマンド ID (デバイスは 1 から)
@@ -606,7 +605,7 @@ impl SettingsDialog {
     }
 
     fn footer_controls(&self) -> [(T, Rect); 2] {
-        let y = self.surface.height - FOOTER + (FOOTER - 32.0) / 2.0;
+        let y = self.surface.footer_button_y(32.0);
         [
             (
                 T::Ok,
@@ -1279,15 +1278,7 @@ impl SettingsDialog {
         }
 
         // 下部の OK / キャンセル (スクロールしない)
-        gfx.fill_rect(
-            Rect::new(
-                0.0,
-                self.surface.height - FOOTER,
-                self.surface.width,
-                FOOTER,
-            ),
-            ui::pal().panel,
-        );
+        self.surface.fill_footer(gfx);
         for (t, r) in self.footer_controls() {
             ui::button(
                 gfx,

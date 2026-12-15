@@ -18,7 +18,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::platform::wide::to_wide;
 use crate::platform::window;
-use crate::render::Gfx;
+use crate::render::{Gfx, Rect};
 
 /// ダイアログの中身。描画・大きさ・DPI・ポインターの出入りは共通の処理 ([`dispatch`]) が受け、
 /// 必要な所だけ各ダイアログのメソッドを呼ぶ。それ以外のメッセージは [`Dialog::handle`] へ渡す。
@@ -36,6 +36,9 @@ pub trait Dialog {
     /// その他のメッセージ。処理したら Some を返す。
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT>;
 }
+
+/// ダイアログ下部の帯 (OK・キャンセルなどのボタンを置く) の高さ (DIP)。
+pub const FOOTER: f32 = 60.0;
 
 /// Direct2D で描くダイアログの描画先と、クライアント領域の大きさ (DIP)。
 pub struct Surface {
@@ -64,6 +67,21 @@ impl Surface {
             height: (rc.bottom - rc.top) as f32 / s,
             tracking_leave: false,
         }
+    }
+
+    /// 下部の帯の範囲。
+    pub fn footer(&self) -> Rect {
+        Rect::new(0.0, self.height - FOOTER, self.width, FOOTER)
+    }
+
+    /// 下部の帯に置く高さ `h` のボタンの上端 (帯の中で上下中央)。
+    pub fn footer_button_y(&self, h: f32) -> f32 {
+        self.height - FOOTER + (FOOTER - h) / 2.0
+    }
+
+    /// 下部の帯の地を塗る。
+    pub fn fill_footer(&self, gfx: &Gfx) {
+        gfx.fill_rect(self.footer(), crate::ui::pal().panel);
     }
 
     /// 描き直しを要求する。
