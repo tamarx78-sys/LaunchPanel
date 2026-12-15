@@ -284,32 +284,11 @@ fn item_button_terminal(
     const ICON: f32 = 20.0;
     let p = pal();
     let fade = |c: Color| c.with_alpha(c.3 * opacity);
-    if hovered {
-        gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
-    } else {
-        gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
-        gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
-    }
-    gfx.stroke_round(
-        r,
-        0.0,
-        fade(if hovered { p.accent_hover } else { p.border }),
-        1.0,
-    );
-    if (1..crate::config::BUTTON_COLORS).contains(&color) {
-        let g = s.color(color);
-        gfx.fill_rect(
-            Rect::new(r.x + 1.0, r.y + 1.0, 4.0, (r.h - 2.0).max(0.0)),
-            fade(Color::rgba(g.0, g.1, g.2, 255)),
-        );
-    }
+    let band = Rect::new(r.x + 1.0, r.y + 1.0, 4.0, (r.h - 2.0).max(0.0));
+    terminal_ground(gfx, r, band, group_color(s, color), hovered, opacity);
     if let Some(b) = icon {
         let ir = Rect::new(r.x + 10.0, r.y + (r.h - ICON) / 2.0, ICON, ICON);
-        if hovered {
-            // 反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く
-            gfx.fill_rect(ir.inset(-2.0, -2.0), fade(p.on_accent));
-        }
-        gfx.bitmap(b, ir, opacity);
+        terminal_icon(gfx, b, ir, hovered, opacity);
     }
     let style = if s.bold_text {
         TextStyle::ItemBold
@@ -353,26 +332,9 @@ pub fn item_tile(
 
     // 地
     if terminal {
-        if hovered {
-            gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
-        } else {
-            gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
-            gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
-        }
-        gfx.stroke_round(
-            r,
-            0.0,
-            fade(if hovered { p.accent_hover } else { p.border }),
-            1.0,
-        );
         // グループの色は上端の帯で示す
-        if (1..crate::config::BUTTON_COLORS).contains(&color) {
-            let g = s.color(color);
-            gfx.fill_rect(
-                Rect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), 4.0),
-                fade(Color::rgba(g.0, g.1, g.2, 255)),
-            );
-        }
+        let band = Rect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), 4.0);
+        terminal_ground(gfx, r, band, group_color(s, color), hovered, opacity);
     } else {
         let bg = s.color(color);
         gfx.fill_round(
@@ -386,11 +348,11 @@ pub fn item_tile(
     if let Some(b) = icon {
         let (ix, iy, size) = parts.icon;
         let ir = Rect::new(r.x + ix, r.y + iy, size, size);
-        if terminal && hovered {
-            // 反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く
-            gfx.fill_rect(ir.inset(-2.0, -2.0), fade(p.on_accent));
+        if terminal {
+            terminal_icon(gfx, b, ir, hovered, opacity);
+        } else {
+            gfx.bitmap(b, ir, opacity);
         }
-        gfx.bitmap(b, ir, opacity);
     }
 
     // 名前
@@ -418,12 +380,59 @@ pub fn item_tile(
     }
 }
 
-/// Hi-Fi スキンのグループの色 (標準の色では None)。キーの中を薄く染める。
-fn hifi_group(s: &crate::config::ItemButtonSettings, color: usize) -> Option<Color> {
+/// グループの色 (標準の色では None)。端末風では帯、Hi-Fi ではキーの中の染めに使う。
+fn group_color(s: &crate::config::ItemButtonSettings, color: usize) -> Option<Color> {
     (1..crate::config::BUTTON_COLORS).contains(&color).then(|| {
         let g = s.color(color);
         Color::rgba(g.0, g.1, g.2, 255)
     })
+}
+
+/// 端末風のボタンの地: 半透明の地を枠線で囲み、強調時は端末の選択のように地を反転する。
+/// グループの色は `band` の帯で示す。横長・正方形のボタンで共通。
+fn terminal_ground(
+    gfx: &Gfx,
+    r: Rect,
+    band: Rect,
+    group: Option<Color>,
+    hovered: bool,
+    opacity: f32,
+) {
+    let p = pal();
+    let fade = |c: Color| c.with_alpha(c.3 * opacity);
+    if hovered {
+        gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
+    } else {
+        gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
+        gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
+    }
+    gfx.stroke_round(
+        r,
+        0.0,
+        fade(if hovered { p.accent_hover } else { p.border }),
+        1.0,
+    );
+    if let Some(g) = group {
+        gfx.fill_rect(band, fade(g));
+    }
+}
+
+/// 端末風のアイコン。強調で反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く。
+fn terminal_icon(
+    gfx: &Gfx,
+    b: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap,
+    ir: Rect,
+    hovered: bool,
+    opacity: f32,
+) {
+    if hovered {
+        let p = pal();
+        gfx.fill_rect(
+            ir.inset(-2.0, -2.0),
+            p.on_accent.with_alpha(p.on_accent.3 * opacity),
+        );
+    }
+    gfx.bitmap(b, ir, opacity);
 }
 
 /// Hi-Fi スキンの横長のボタン: アクリルのキーに、左のアイコンと名前 (暖かい白、影付き)。
@@ -439,7 +448,7 @@ fn item_button_hifi(
     opacity: f32,
 ) {
     const ICON: f32 = 20.0;
-    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+    crate::hifi::key(gfx, r, hovered, group_color(s, color), opacity);
     if let Some(b) = icon {
         gfx.bitmap(
             b,
@@ -475,7 +484,7 @@ fn item_tile_hifi(
     hovered: bool,
     opacity: f32,
 ) {
-    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+    crate::hifi::key(gfx, r, hovered, group_color(s, color), opacity);
     if let Some(b) = icon {
         let (ix, iy, size) = parts.icon;
         gfx.bitmap(b, Rect::new(r.x + ix, r.y + iy, size, size), opacity);
