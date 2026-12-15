@@ -359,12 +359,15 @@ impl SettingsDialog {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let name_edits = [0, 1].map(|i| {
-            crate::textbox::create(
+            let edit = crate::textbox::create(
                 hwnd,
                 NAME_EDIT_ID + i,
                 &current.audio.devices[i].name,
                 "空欄ならデバイス名",
-            )
+            );
+            // Enter (OK) と Esc (キャンセル) を入力欄からも受け付ける
+            crate::textbox::forward_enter_esc(edit, hwnd);
+            edit
         });
         let mut dialog = Self {
             hwnd,
