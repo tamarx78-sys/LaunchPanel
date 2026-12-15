@@ -51,15 +51,45 @@ const NO_DEVICE_COMMAND: usize = 1000;
 /// 「ボタンの形」の選択肢の並び (`T::Shape` の番号)
 const SHAPES: [ButtonShape; 2] = [ButtonShape::Wide, ButtonShape::Square];
 
-/// タブの見出し (`T::Tab` の番号の順)
-const TABS: [&str; 6] = [
-    "外観",
-    "背景",
-    "ボタン",
-    "情報エリア",
-    "オーディオ",
-    "呼び出し",
-];
+/// 上部のタブ (左からこの順に並ぶ)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Appearance,
+    Backdrop,
+    Buttons,
+    Dashboard,
+    Audio,
+    Invoke,
+}
+
+impl Tab {
+    const ALL: [Tab; 6] = [
+        Tab::Appearance,
+        Tab::Backdrop,
+        Tab::Buttons,
+        Tab::Dashboard,
+        Tab::Audio,
+        Tab::Invoke,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Appearance => "外観",
+            Tab::Backdrop => "背景",
+            Tab::Buttons => "ボタン",
+            Tab::Dashboard => "情報エリア",
+            Tab::Audio => "オーディオ",
+            Tab::Invoke => "呼び出し",
+        }
+    }
+
+    /// 隣のタブ (端では反対の端へ回る)
+    fn next(self, back: bool) -> Tab {
+        let n = Self::ALL.len();
+        let i = self as usize;
+        Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
 /// 上部のタブの帯の高さ (スクロールしない)
 const TAB_BAR_H: f32 = 48.0;
 
@@ -67,7 +97,7 @@ thread_local! {
     static RESULT: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static PREVIEW: RefCell<Option<Look>> = const { RefCell::new(None) };
     /// 最後に開いていたタブ (アプリの実行中だけ覚える)
-    static LAST_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_TAB: std::cell::Cell<Tab> = const { std::cell::Cell::new(Tab::Appearance) };
 }
 
 /// キーがいま押されているか。
@@ -119,8 +149,8 @@ pub fn open(owner: HWND, current: &Settings, icon: Option<&Pixels>) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum T {
-    /// 上部のタブ ([`TABS`] の番号)
-    Tab(usize),
+    /// 上部のタブ
+    Tab(Tab),
     Skin,
     ColumnWidth,
     Shadow,
@@ -201,6 +231,109 @@ struct Layout {
     height: f32,
 }
 
+/// 上から順に行を積んでレイアウトを作る。`y` は次に置く行の上端 (コンテンツ座標)。
+struct Builder<'a> {
+    gfx: &'a Gfx,
+    l: Layout,
+    y: f32,
+    /// 中身の幅と右端
+    cw: f32,
+    right: f32,
+}
+
+impl<'a> Builder<'a> {
+    fn new(gfx: &'a Gfx, width: f32) -> Self {
+        let cw = (width - MARGIN * 2.0).max(100.0);
+        Self {
+            gfx,
+            l: Layout::default(),
+            y: 16.0,
+            cw,
+            right: MARGIN + cw,
+        }
+    }
+
+    fn finish(mut self) -> Layout {
+        self.l.height = self.y + 8.0;
+        self.l
+    }
+
+    fn text(&mut self, text: impl Into<String>, r: Rect, color: Color, style: TextStyle) {
+        self.l.texts.push((text.into(), r, color, style));
+    }
+
+    fn control(&mut self, t: T, r: Rect) {
+        self.l.controls.push((t, r));
+    }
+
+    fn heading(&mut self, text: &str) {
+        let r = Rect::new(MARGIN, self.y, self.cw, 30.0);
+        self.text(text, r, ui::pal().text, TextStyle::Heading);
+        self.y += 38.0;
+    }
+
+    fn caption(&mut self, text: &str, color: Color) {
+        let (_, h) = self.gfx.measure(text, TextStyle::Caption, self.cw);
+        let r = Rect::new(MARGIN, self.y, self.cw, h + 2.0);
+        self.text(text, r, color, TextStyle::Caption);
+        self.y += h + 12.0;
+    }
+
+    /// 行の左の項目名 (行は進めない。操作部品は呼び出し側で置く)
+    fn label(&mut self, text: &str) {
+        let r = Rect::new(MARGIN, self.y, self.cw, ROW);
+        self.text(text, r, ui::pal().text, TextStyle::Label);
+    }
+
+    /// 左に項目名、右端に操作部品を置く1行。部品の位置を返す
+    fn row(&mut self, label: &str, t: T, w: f32, h: f32) -> Rect {
+        let label_r = Rect::new(MARGIN, self.y, self.cw - w - 12.0, ROW);
+        self.text(label, label_r, ui::pal().text, TextStyle::Label);
+        let r = Rect::new(self.right - w, self.y + (ROW - h) / 2.0, w, h);
+        self.control(t, r);
+        self.y += ROW;
+        r
+    }
+
+    /// スライダーと右側の値表示
+    fn slider_row(&mut self, label: &str, t: T, value: i32) {
+        let r = self.row(label, t, 250.0, 24.0);
+        self.l.controls.last_mut().unwrap().1 = Rect::new(r.x, r.y, r.w - 56.0, r.h);
+        self.text(
+            format!("{value}%"),
+            Rect::new(r.x + r.w - 48.0, r.y, 48.0, r.h),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+    }
+
+    /// 色見本と左側の RGB 値
+    fn color_row(&mut self, label: &str, t: T, c: Rgb) {
+        let r = self.row(label, t, 48.0, 28.0);
+        self.text(
+            format!("R {}  G {}  B {}", c.0, c.1, c.2),
+            Rect::new(r.x - 150.0, r.y, 140.0, r.h),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+    }
+
+    /// 左に項目名、右詰めに選択肢のボタン (`widths` の幅で `make(番号)` の部品) を並べる1行
+    fn choices(&mut self, label: &str, make: fn(usize) -> T, widths: &[f32]) {
+        self.label(label);
+        let mut x = self.right;
+        for (i, &w) in widths.iter().enumerate().rev() {
+            x -= w;
+            self.control(
+                make(i),
+                Rect::new(x, self.y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
+            );
+            x -= 6.0;
+        }
+        self.y += ROW;
+    }
+}
+
 struct SettingsDialog {
     hwnd: HWND,
     owner: HWND,
@@ -214,8 +347,8 @@ struct SettingsDialog {
     width: f32,
     height: f32,
     scroll: f32,
-    /// 表示中のタブ ([`TABS`] の番号)
-    tab: usize,
+    /// 表示中のタブ
+    tab: Tab,
     hover: Option<T>,
     pressed: Option<T>,
     drag: Option<Drag>,
@@ -262,7 +395,7 @@ impl SettingsDialog {
             width: (rc.right - rc.left) as f32 / s,
             height: (rc.bottom - rc.top) as f32 / s,
             scroll: 0.0,
-            tab: LAST_TAB.with(|t| t.get()).min(TABS.len() - 1),
+            tab: LAST_TAB.with(|t| t.get()),
             hover: None,
             pressed: None,
             drag: None,
@@ -294,410 +427,220 @@ impl SettingsDialog {
     // ───────────── レイアウト ─────────────
 
     fn layout(&self) -> Layout {
-        let mut l = Layout::default();
-        let Some(gfx) = &self.gfx else { return l };
-        let cw = (self.width - MARGIN * 2.0).max(100.0);
-        let right = MARGIN + cw;
-        let mut y = 16.0;
-
-        let heading = |l: &mut Layout, y: &mut f32, text: &str| {
-            l.texts.push((
-                text.into(),
-                Rect::new(MARGIN, *y, cw, 30.0),
-                ui::pal().text,
-                TextStyle::Heading,
-            ));
-            *y += 38.0;
+        let Some(gfx) = &self.gfx else {
+            return Layout::default();
         };
-        let caption = |l: &mut Layout, y: &mut f32, text: &str, color: Color| {
-            let (_, h) = gfx.measure(text, TextStyle::Caption, cw);
-            l.texts.push((
-                text.into(),
-                Rect::new(MARGIN, *y, cw, h + 2.0),
-                color,
-                TextStyle::Caption,
-            ));
-            *y += h + 12.0;
-        };
-        // 左に項目名、右端に操作部品を置く1行
-        let row = |l: &mut Layout, y: &mut f32, label: &str, t: T, w: f32, h: f32| -> Rect {
-            l.texts.push((
-                label.into(),
-                Rect::new(MARGIN, *y, cw - w - 12.0, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let r = Rect::new(right - w, *y + (ROW - h) / 2.0, w, h);
-            l.controls.push((t, r));
-            *y += ROW;
-            r
-        };
-        // スライダーと右側の値表示
-        let slider_row = |l: &mut Layout, y: &mut f32, label: &str, t: T, value: i32| {
-            let r = row(l, y, label, t, 250.0, 24.0);
-            let slider = Rect::new(r.x, r.y, r.w - 56.0, r.h);
-            l.controls.last_mut().unwrap().1 = slider;
-            l.texts.push((
-                format!("{value}%"),
-                Rect::new(r.x + r.w - 48.0, r.y, 48.0, r.h),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-        };
-        let color_row = |l: &mut Layout, y: &mut f32, label: &str, t: T, c: Rgb| {
-            let r = row(l, y, label, t, 48.0, 28.0);
-            let text = format!("R {}  G {}  B {}", c.0, c.1, c.2);
-            l.texts.push((
-                text,
-                Rect::new(r.x - 150.0, r.y, 140.0, r.h),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-        };
-
-        if self.tab == 0 {
-            // 0. スキン
-            heading(&mut l, &mut y, "スキン");
-            row(&mut l, &mut y, "見た目", T::Skin, 220.0, CTRL_H);
-            caption(
-                &mut l,
-                &mut y,
-                "メインウィンドウ・設定画面・編集画面の配色と字体をまとめて切り替えます。選ぶとすぐに反映され、キャンセルで元に戻ります。",
-                ui::pal().muted,
-            );
-            y += 12.0;
-
-            // 1. ウィンドウ
-            heading(&mut l, &mut y, "ウィンドウ");
-            l.texts.push((
-                "ボタンの形".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [76.0, 76.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::Shape(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            row(&mut l, &mut y, "1列の幅", T::ColumnWidth, 160.0, CTRL_H);
-            l.texts.push((
-                "呼び出し時のページ".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [86.0, 100.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::ShowPage(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            row(
-                &mut l,
-                &mut y,
-                "ウィンドウに影を表示",
-                T::Shadow,
-                46.0,
-                24.0,
-            );
-            slider_row(
-                &mut l,
-                &mut y,
-                "影の濃さ",
-                T::ShadowOpacity,
-                self.draft.window.shadow_opacity,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                &format!(
-                    "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {}～{}px。正方形ではボタンの高さも列幅に揃います)。アイテムが収まらない時はページに分かれ、ホイール・背景の左右ドラッグ・下部の矢印で切り替えます。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
-                    self.draft.window.button_shape.column_width_range().0,
-                    self.draft.window.button_shape.column_width_range().1,
-                ),
-                ui::pal().muted,
-            );
-            y += 12.0;
+        let mut b = Builder::new(gfx, self.width);
+        match self.tab {
+            Tab::Appearance => self.layout_appearance(&mut b),
+            Tab::Backdrop => self.layout_backdrop(&mut b),
+            Tab::Buttons => self.layout_buttons(&mut b),
+            Tab::Dashboard => self.layout_dashboard(&mut b),
+            Tab::Audio => self.layout_audio(&mut b),
+            Tab::Invoke => self.layout_invoke(&mut b),
         }
+        b.finish()
+    }
 
-        if self.tab == 3 {
-            // 情報エリア
-            row(
-                &mut l,
-                &mut y,
-                "上部に時計・CPU・GPU・ドライブを表示",
-                T::Dashboard,
-                46.0,
-                24.0,
-            );
-            l.texts.push((
-                "表示するドライブ".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            // ドライブ文字のボタンを右詰めで並べ、入りきらなければ次の行へ
-            let (bw, gap) = (44.0, 6.0);
-            let per_line = (((cw - 150.0 + gap) / (bw + gap)) as usize).max(1);
-            for (i, _) in self.drives.iter().enumerate() {
-                let (line, pos) = (i / per_line, i % per_line);
-                let n = (self.drives.len() - line * per_line).min(per_line);
-                let x = right - (n - pos) as f32 * (bw + gap) + gap;
-                l.controls.push((
-                    T::Drive(i),
-                    Rect::new(
-                        x,
-                        y + line as f32 * (CTRL_H + 6.0) + (ROW - CTRL_H) / 2.0,
-                        bw,
-                        CTRL_H,
-                    ),
-                ));
-            }
-            let lines = self.drives.len().div_ceil(per_line).max(1);
-            y += ROW + (lines - 1) as f32 * (CTRL_H + 6.0);
-            caption(
-                &mut l,
-                &mut y,
-                "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
-                ui::pal().muted,
-            );
-            y += 12.0;
-        }
+    /// 外観: スキンとウィンドウ
+    fn layout_appearance(&self, b: &mut Builder) {
+        b.heading("スキン");
+        b.row("見た目", T::Skin, 220.0, CTRL_H);
+        b.caption(
+            "メインウィンドウ・設定画面・編集画面の配色と字体をまとめて切り替えます。選ぶとすぐに反映され、キャンセルで元に戻ります。",
+            ui::pal().muted,
+        );
+        b.y += 12.0;
 
-        if self.tab == 4 {
-            // オーディオ出力の切り替え
-            row(
-                &mut l,
-                &mut y,
-                "下部に出力先の切り替えを表示",
-                T::Audio,
-                46.0,
-                24.0,
-            );
-            for (i, ab) in ["A", "B"].iter().enumerate() {
-                row(
-                    &mut l,
-                    &mut y,
-                    &format!("出力デバイス {ab}"),
-                    T::AudioDevice(i),
-                    240.0,
-                    CTRL_H,
-                );
-                row(
-                    &mut l,
-                    &mut y,
-                    &format!("{ab} の表示名"),
-                    T::AudioName(i),
-                    240.0,
-                    CTRL_H,
-                );
-            }
-            caption(
-                &mut l,
-                &mut y,
-                "下部のボタンで Windows の既定の出力先 (通常・マルチメディア・通信) を切り替えます。スピーカー・ヘッドホン・USB DAC・HDMI など任意の 2 つを選べ、デバイスは名前ではなく固有の ID で覚えます。表示灯が点いている側がいまの出力先で、Windows 側で変えた場合も反映します。",
-                ui::pal().muted,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                "既定の出力先の変更には Windows の非公開の仕組みを使っています (多くの切り替えツールと同じ)。Windows の更新で切り替えられなくなった場合も、表示は実際の出力先に合わせます。",
+        b.heading("ウィンドウ");
+        b.choices("ボタンの形", T::Shape, &[76.0, 76.0]);
+        b.row("1列の幅", T::ColumnWidth, 160.0, CTRL_H);
+        b.choices("呼び出し時のページ", T::ShowPage, &[86.0, 100.0]);
+        b.row("ウィンドウに影を表示", T::Shadow, 46.0, 24.0);
+        b.slider_row(
+            "影の濃さ",
+            T::ShadowOpacity,
+            self.draft.window.shadow_opacity,
+        );
+        let (min, max) = self.draft.window.button_shape.column_width_range();
+        b.caption(
+            &format!(
+                "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {min}～{max}px。正方形ではボタンの高さも列幅に揃います)。アイテムが収まらない時はページに分かれ、ホイール・背景の左右ドラッグ・下部の矢印で切り替えます。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
+            ),
+            ui::pal().muted,
+        );
+        b.y += 12.0;
+    }
+
+    /// 背景: 画像と、画像がない時の背景
+    fn layout_backdrop(&self, b: &mut Builder) {
+        if self.skin().palette.style == crate::skin::Style::HiFi {
+            b.caption(
+                "Hi-Fi (アルミ) スキンでは、背景はアルミの地になります。ここでの設定は、ほかのスキンとシンプルモード (Ctrl + デスクトップのダブルクリック) で使います。",
                 ui::pal().warning,
             );
-            y += 12.0;
         }
-
-        if self.tab == 1 {
-            // 2. 背景
-            if self.skin().palette.style == crate::skin::Style::HiFi {
-                caption(
-                    &mut l,
-                    &mut y,
-                    "Hi-Fi (アルミ) スキンでは、背景はアルミの地になります。ここでの設定は、ほかのスキンとシンプルモード (Ctrl + デスクトップのダブルクリック) で使います。",
-                    ui::pal().warning,
-                );
-            }
-            l.controls
-                .push((T::DropZone, Rect::new(MARGIN, y, cw, 120.0)));
-            y += 130.0;
-            l.controls
-                .push((T::Browse, Rect::new(MARGIN, y, 100.0, CTRL_H)));
-            l.controls
-                .push((T::Clear, Rect::new(MARGIN + 108.0, y, 100.0, CTRL_H)));
-            y += CTRL_H + 10.0;
-            match &self.background_message {
-                Some((m, true)) => caption(&mut l, &mut y, m, ui::pal().error),
-                Some((m, false)) => caption(&mut l, &mut y, m, ui::pal().warning),
-                None => caption(
-                    &mut l,
-                    &mut y,
-                    &format!(
-                        "画像ファイルをドロップするか、参照から選びます。幅・高さとも {MAX_IMAGE}px 未満の画像を指定できます。"
-                    ),
-                    ui::pal().muted,
+        b.control(T::DropZone, Rect::new(MARGIN, b.y, b.cw, 120.0));
+        b.y += 130.0;
+        b.control(T::Browse, Rect::new(MARGIN, b.y, 100.0, CTRL_H));
+        b.control(T::Clear, Rect::new(MARGIN + 108.0, b.y, 100.0, CTRL_H));
+        b.y += CTRL_H + 10.0;
+        match &self.background_message {
+            Some((m, true)) => b.caption(m, ui::pal().error),
+            Some((m, false)) => b.caption(m, ui::pal().warning),
+            None => b.caption(
+                &format!(
+                    "画像ファイルをドロップするか、参照から選びます。幅・高さとも {MAX_IMAGE}px 未満の画像を指定できます。"
                 ),
-            }
-            // 画像がない時の背景 (なし / 壁紙ぼかし / アクリル)
-            l.texts.push((
-                "画像がない時の背景".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [86.0, 100.0, 60.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::BackdropKind(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            slider_row(&mut l, &mut y, "ぼかしの強さ", T::Blur, self.draft.blur);
-            slider_row(&mut l, &mut y, "暗さ", T::Tint, self.draft.tint);
-            caption(
-                &mut l,
-                &mut y,
-                "ぼかしの強さは壁紙ぼかしと背景画像に効きます。アクリルは裏のウィンドウも透けて見えますが、ぼかしの強さは Windows が決めます (Windows 11 のみ。使えない環境では壁紙ぼかしになります)。",
                 ui::pal().muted,
-            );
-            if self.draft.backdrop == Backdrop::Acrylic && !transparency_enabled() {
-                caption(
-                    &mut l,
-                    &mut y,
-                    "Windows の「透明効果」がオフのため、アクリルは単色で表示されます (設定 > 個人用設定 > 色 > 透明効果)。",
-                    ui::pal().warning,
-                );
-            }
-            y += 12.0;
+            ),
         }
+        // なし / 壁紙ぼかし / アクリル
+        b.choices("画像がない時の背景", T::BackdropKind, &[86.0, 100.0, 60.0]);
+        b.slider_row("ぼかしの強さ", T::Blur, self.draft.blur);
+        b.slider_row("暗さ", T::Tint, self.draft.tint);
+        b.caption(
+            "ぼかしの強さは壁紙ぼかしと背景画像に効きます。アクリルは裏のウィンドウも透けて見えますが、ぼかしの強さは Windows が決めます (Windows 11 のみ。使えない環境では壁紙ぼかしになります)。",
+            ui::pal().muted,
+        );
+        if self.draft.backdrop == Backdrop::Acrylic && !transparency_enabled() {
+            b.caption(
+                "Windows の「透明効果」がオフのため、アクリルは単色で表示されます (設定 > 個人用設定 > 色 > 透明効果)。",
+                ui::pal().warning,
+            );
+        }
+        b.y += 12.0;
+    }
 
-        if self.tab == 2 {
-            // 3. ボタン
-            let b = &self.draft.item_button;
-            if !self.skin().palette.uses_button_colors() {
-                let text = if self.skin().palette.style == crate::skin::Style::HiFi {
-                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにアクリルのキーを使います。グループの色はキーの中を薄く染めて示し、太字の設定はそのまま効きます。"
-                } else {
-                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。"
-                };
-                caption(&mut l, &mut y, text, ui::pal().warning);
-            }
-            color_row(
-                &mut l,
-                &mut y,
-                "背景色 (標準)",
-                T::ButtonColor(0),
-                b.background_color,
-            );
-            // グループの色 1～5 は色見本だけを右詰めで並べる
-            l.texts.push((
-                "グループの色 (1～5)".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            for i in 1..BUTTON_COLORS {
-                let x = right - (BUTTON_COLORS - i) as f32 * 42.0 + 6.0;
-                l.controls
-                    .push((T::ButtonColor(i), Rect::new(x, y + 8.0, 36.0, 28.0)));
-            }
-            y += ROW;
-            caption(
-                &mut l,
-                &mut y,
-                "ボタンの右クリックメニューの「ボタンの色」か編集画面で、ボタンごとに色を割り当てられます。",
-                ui::pal().muted,
-            );
-            slider_row(
-                &mut l,
-                &mut y,
-                "透過率 (0% = 不透明)",
-                T::Transparency,
-                b.transparency,
-            );
-            color_row(&mut l, &mut y, "テキスト色", T::TextColor, b.text_color);
-            row(&mut l, &mut y, "太字", T::Bold, 46.0, 24.0);
-            y += 6.0;
-            l.texts.push((
-                "プレビュー (ポインターを重ねると強調表示)".into(),
-                Rect::new(MARGIN, y, cw, 20.0),
-                ui::pal().muted,
-                TextStyle::Caption,
-            ));
-            y += 24.0;
-            // 正方形はボタンが高いので、プレビューの枠も高くする
-            let preview_h = match self.draft.window.button_shape {
-                ButtonShape::Wide => 76.0,
-                ButtonShape::Square => 116.0,
+    /// ボタン: 色・透過率・字体とプレビュー
+    fn layout_buttons(&self, b: &mut Builder) {
+        let s = &self.draft.item_button;
+        if !self.skin().palette.uses_button_colors() {
+            let text = if self.skin().palette.style == crate::skin::Style::HiFi {
+                "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにアクリルのキーを使います。グループの色はキーの中を薄く染めて示し、太字の設定はそのまま効きます。"
+            } else {
+                "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。"
             };
-            l.controls
-                .push((T::Preview, Rect::new(MARGIN, y, cw, preview_h)));
-            y += preview_h + 10.0;
-            l.controls
-                .push((T::Reset, Rect::new(MARGIN, y, 150.0, CTRL_H)));
-            y += CTRL_H + 22.0;
+            b.caption(text, ui::pal().warning);
         }
-
-        if self.tab == 5 {
-            // 4. 呼び出し (ホットキーとデスクトップのダブルクリック)
-            let mut x = MARGIN;
-            for (i, w) in [62.0, 62.0, 66.0, 62.0].into_iter().enumerate() {
-                l.controls.push((
-                    T::Modifier(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x += w + 6.0;
-            }
-            l.texts.push((
-                "+".into(),
-                Rect::new(x, y, 20.0, ROW),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-            l.controls.push((
-                T::Key,
-                Rect::new(x + 26.0, y + (ROW - CTRL_H) / 2.0, 72.0, CTRL_H),
-            ));
-            y += ROW + 4.0;
-            match &self.hotkey_message {
-                Some(m) => caption(&mut l, &mut y, m, ui::pal().error),
-                None => caption(
-                    &mut l,
-                    &mut y,
-                    "ホットキーの変更は次回起動時から有効になります。Win は現在のバージョンでは変更できません。",
-                    ui::pal().muted,
-                ),
-            }
-            row(
-                &mut l,
-                &mut y,
-                "デスクトップ空白のダブルクリックで表示",
-                T::Desktop,
-                46.0,
-                24.0,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                "ダブルクリックした位置に表示します。Ctrl を押しながらダブルクリックすると、情報エリア・出力先の切り替えを隠し横長のボタンにしたシンプルな表示 (v2.3.0 相当) で表示します (設定は変わらず、次に呼び出す時は元の表示)。",
-                ui::pal().muted,
-            );
+        b.color_row("背景色 (標準)", T::ButtonColor(0), s.background_color);
+        // グループの色 1～5 は色見本だけを右詰めで並べる
+        b.label("グループの色 (1～5)");
+        for i in 1..BUTTON_COLORS {
+            let x = b.right - (BUTTON_COLORS - i) as f32 * 42.0 + 6.0;
+            b.control(T::ButtonColor(i), Rect::new(x, b.y + 8.0, 36.0, 28.0));
         }
+        b.y += ROW;
+        b.caption(
+            "ボタンの右クリックメニューの「ボタンの色」か編集画面で、ボタンごとに色を割り当てられます。",
+            ui::pal().muted,
+        );
+        b.slider_row("透過率 (0% = 不透明)", T::Transparency, s.transparency);
+        b.color_row("テキスト色", T::TextColor, s.text_color);
+        b.row("太字", T::Bold, 46.0, 24.0);
+        b.y += 6.0;
+        b.text(
+            "プレビュー (ポインターを重ねると強調表示)",
+            Rect::new(MARGIN, b.y, b.cw, 20.0),
+            ui::pal().muted,
+            TextStyle::Caption,
+        );
+        b.y += 24.0;
+        // 正方形はボタンが高いので、プレビューの枠も高くする
+        let preview_h = match self.draft.window.button_shape {
+            ButtonShape::Wide => 76.0,
+            ButtonShape::Square => 116.0,
+        };
+        b.control(T::Preview, Rect::new(MARGIN, b.y, b.cw, preview_h));
+        b.y += preview_h + 10.0;
+        b.control(T::Reset, Rect::new(MARGIN, b.y, 150.0, CTRL_H));
+        b.y += CTRL_H + 22.0;
+    }
 
-        l.height = y + 8.0;
-        l
+    /// 情報エリア: 表示の有無とドライブ
+    fn layout_dashboard(&self, b: &mut Builder) {
+        b.row(
+            "上部に時計・CPU・GPU・ドライブを表示",
+            T::Dashboard,
+            46.0,
+            24.0,
+        );
+        b.label("表示するドライブ");
+        // ドライブ文字のボタンを右詰めで並べ、入りきらなければ次の行へ
+        let (bw, gap) = (44.0, 6.0);
+        let per_line = (((b.cw - 150.0 + gap) / (bw + gap)) as usize).max(1);
+        for i in 0..self.drives.len() {
+            let (line, pos) = (i / per_line, i % per_line);
+            let n = (self.drives.len() - line * per_line).min(per_line);
+            let x = b.right - (n - pos) as f32 * (bw + gap) + gap;
+            let y = b.y + line as f32 * (CTRL_H + 6.0) + (ROW - CTRL_H) / 2.0;
+            b.control(T::Drive(i), Rect::new(x, y, bw, CTRL_H));
+        }
+        let lines = self.drives.len().div_ceil(per_line).max(1);
+        b.y += ROW + (lines - 1) as f32 * (CTRL_H + 6.0);
+        b.caption(
+            "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
+            ui::pal().muted,
+        );
+        b.y += 12.0;
+    }
+
+    /// オーディオ: 出力先の切り替え
+    fn layout_audio(&self, b: &mut Builder) {
+        b.row("下部に出力先の切り替えを表示", T::Audio, 46.0, 24.0);
+        for (i, ab) in ["A", "B"].iter().enumerate() {
+            b.row(
+                &format!("出力デバイス {ab}"),
+                T::AudioDevice(i),
+                240.0,
+                CTRL_H,
+            );
+            b.row(&format!("{ab} の表示名"), T::AudioName(i), 240.0, CTRL_H);
+        }
+        b.caption(
+            "下部のボタンで Windows の既定の出力先 (通常・マルチメディア・通信) を切り替えます。スピーカー・ヘッドホン・USB DAC・HDMI など任意の 2 つを選べ、デバイスは名前ではなく固有の ID で覚えます。表示灯が点いている側がいまの出力先で、Windows 側で変えた場合も反映します。",
+            ui::pal().muted,
+        );
+        b.caption(
+            "既定の出力先の変更には Windows の非公開の仕組みを使っています (多くの切り替えツールと同じ)。Windows の更新で切り替えられなくなった場合も、表示は実際の出力先に合わせます。",
+            ui::pal().warning,
+        );
+        b.y += 12.0;
+    }
+
+    /// 呼び出し: ホットキーとデスクトップのダブルクリック
+    fn layout_invoke(&self, b: &mut Builder) {
+        let top = b.y + (ROW - CTRL_H) / 2.0;
+        let mut x = MARGIN;
+        for (i, w) in [62.0, 62.0, 66.0, 62.0].into_iter().enumerate() {
+            b.control(T::Modifier(i), Rect::new(x, top, w, CTRL_H));
+            x += w + 6.0;
+        }
+        b.text(
+            "+",
+            Rect::new(x, b.y, 20.0, ROW),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+        b.control(T::Key, Rect::new(x + 26.0, top, 72.0, CTRL_H));
+        b.y += ROW + 4.0;
+        match &self.hotkey_message {
+            Some(m) => b.caption(m, ui::pal().error),
+            None => b.caption(
+                "ホットキーの変更は次回起動時から有効になります。Win は現在のバージョンでは変更できません。",
+                ui::pal().muted,
+            ),
+        }
+        b.row(
+            "デスクトップ空白のダブルクリックで表示",
+            T::Desktop,
+            46.0,
+            24.0,
+        );
+        b.caption(
+            "ダブルクリックした位置に表示します。Ctrl を押しながらダブルクリックすると、情報エリア・出力先の切り替えを隠し横長のボタンにしたシンプルな表示 (v2.3.0 相当) で表示します (設定は変わらず、次に呼び出す時は元の表示)。",
+            ui::pal().muted,
+        );
     }
 
     fn footer_controls(&self) -> [(T, Rect); 2] {
@@ -728,11 +671,14 @@ impl SettingsDialog {
     fn tab_rects(&self) -> Vec<(T, Rect)> {
         let cw = (self.width - MARGIN * 2.0).max(100.0);
         let gap = 4.0;
-        let w = (cw - gap * (TABS.len() - 1) as f32) / TABS.len() as f32;
-        (0..TABS.len())
-            .map(|i| {
+        let n = Tab::ALL.len();
+        let w = (cw - gap * (n - 1) as f32) / n as f32;
+        Tab::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, tab)| {
                 (
-                    T::Tab(i),
+                    T::Tab(tab),
                     Rect::new(MARGIN + i as f32 * (w + gap), 10.0, w, CTRL_H),
                 )
             })
@@ -740,7 +686,7 @@ impl SettingsDialog {
     }
 
     /// タブを切り替える (中身は先頭から表示する)。
-    fn select_tab(&mut self, tab: usize) {
+    fn select_tab(&mut self, tab: Tab) {
         if tab != self.tab {
             self.tab = tab;
             self.scroll = 0.0;
@@ -1106,7 +1052,7 @@ impl SettingsDialog {
         // 設定画面へのドロップは背景画像の指定だけに使う (本体のアイテム登録とは別ウィンドウ)
         if let Some(path) = window::dropped_files(hdrop).first() {
             // 結果が見えるよう背景のタブへ
-            self.select_tab(1);
+            self.select_tab(Tab::Backdrop);
             self.set_background(path);
             self.invalidate();
         }
@@ -1521,8 +1467,8 @@ impl SettingsDialog {
             ui::pal().border,
         );
         for (t, r) in self.tab_rects() {
-            let T::Tab(i) = t else { continue };
-            ui::toggle(gfx, r, TABS[i], i == self.tab, self.state(t));
+            let T::Tab(tab) = t else { continue };
+            ui::toggle(gfx, r, tab.title(), tab == self.tab, self.state(t));
         }
 
         // 下部の OK / キャンセル (スクロールしない)
@@ -1941,13 +1887,7 @@ impl Dialog for SettingsDialog {
                 k if k == VK_RETURN.0 => self.finish(true),
                 // Ctrl + Tab で次のタブ、Ctrl + Shift + Tab で前のタブ
                 k if k == VK_TAB.0 && key_down(VK_CONTROL.0) => {
-                    let back = key_down(VK_SHIFT.0);
-                    let n = TABS.len();
-                    self.select_tab(if back {
-                        (self.tab + n - 1) % n
-                    } else {
-                        (self.tab + 1) % n
-                    });
+                    self.select_tab(self.tab.next(key_down(VK_SHIFT.0)));
                     self.invalidate();
                 }
                 _ => return None,
@@ -1956,5 +1896,25 @@ impl Dialog for SettingsDialog {
             _ => return None,
         }
         Some(LRESULT(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tab;
+
+    #[test]
+    fn tabs_are_listed_in_declaration_order() {
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+            assert_eq!(tab as usize, i);
+        }
+    }
+
+    #[test]
+    fn next_tab_wraps_around() {
+        assert_eq!(Tab::Appearance.next(false), Tab::Backdrop);
+        assert_eq!(Tab::Invoke.next(false), Tab::Appearance);
+        assert_eq!(Tab::Appearance.next(true), Tab::Invoke);
+        assert_eq!(Tab::Audio.next(true), Tab::Dashboard);
     }
 }
