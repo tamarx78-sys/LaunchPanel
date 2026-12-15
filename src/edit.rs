@@ -6,27 +6,21 @@
 
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DeleteObject, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
-    SetBkColor, SetTextColor, ValidateRect,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
 
 use crate::config::{BUTTON_COLORS, Item, ItemButtonSettings, Rgb};
 use crate::dialog::{self, Dialog};
 use crate::droptarget::{self, DROP_DONE, DROP_ENTER, DROP_LEAVE, WM_APP_DROP};
 use crate::platform::icon::{self, Pixels};
-use crate::platform::wide::to_wide;
 use crate::platform::window;
 use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
+use crate::textbox;
 use crate::ui::{self, State};
 
 /// 編集ダイアログが閉じた (wParam: 保存なら 1)。結果は [`take_result`] で受け取る。
@@ -35,7 +29,6 @@ pub const WM_APP_EDIT: u32 = WM_APP + 15;
 const MARGIN: f32 = 24.0;
 const FOOTER: f32 = 60.0;
 const NAME_FRAME: Rect = Rect::new(MARGIN, 46.0, 0.0, 36.0);
-const EDIT_H: f32 = 20.0;
 const PATH_BOX_Y: f32 = 146.0;
 const PATH_BOX_H: f32 = 68.0;
 const BUTTONS_Y: f32 = 262.0;
@@ -91,8 +84,7 @@ struct EditDialog {
     color: usize,
     palette: [Rgb; BUTTON_COLORS],
     name_edit: HWND,
-    font: HFONT,
-    edit_brush: HBRUSH,
+    edit_style: textbox::EditStyle,
     gfx: Option<Gfx>,
     icon: Option<Pixels>,
     icon_bitmap: CachedBitmap,
@@ -109,38 +101,14 @@ impl EditDialog {
     fn new(hwnd: HWND, owner: HWND, id: u64, item: Item, palette: [Rgb; BUTTON_COLORS]) -> Self {
         let s = window::scale(hwnd);
         let mut rc = windows::Win32::Foundation::RECT::default();
-        // SAFETY: 子ウィンドウ (名前の入力欄) の生成と設定
-        let (name_edit, edit_brush) = unsafe {
+        // SAFETY: 自分のウィンドウのクライアント領域の取得
+        unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
-            let text = to_wide(&item.name);
-            let edit = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                PCWSTR(text.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
-                0,
-                10,
-                10,
-                Some(hwnd),
-                Some(HMENU(EDIT_ID as *mut _)),
-                None,
-                None,
-            )
-            .unwrap_or_default();
-            let hint = to_wide("空欄ならパスから自動で付けます");
-            // EM_SETCUEBANNER: 空欄の時に薄く表示する案内
-            SendMessageW(
-                edit,
-                0x1501,
-                Some(WPARAM(1)),
-                Some(LPARAM(hint.as_ptr() as isize)),
-            );
-            // Enter (保存) と Esc (キャンセル) を入力欄からも受け付ける
-            let _ = SetWindowSubclass(edit, Some(edit_keys), 1, hwnd.0 as usize);
-            let brush = CreateSolidBrush(colorref(ui::pal().control));
-            (edit, brush)
-        };
+        }
+        let name_edit =
+            textbox::create(hwnd, EDIT_ID, &item.name, "空欄ならパスから自動で付けます");
+        // Enter (保存) と Esc (キャンセル) を入力欄からも受け付ける
+        textbox::forward_enter_esc(name_edit, hwnd);
         droptarget::register(hwnd);
         let mut dialog = Self {
             hwnd,
@@ -150,8 +118,7 @@ impl EditDialog {
             color: item.color.min(BUTTON_COLORS - 1),
             palette,
             name_edit,
-            font: HFONT::default(),
-            edit_brush,
+            edit_style: textbox::EditStyle::new(),
             gfx: Gfx::new().ok(),
             icon: None,
             icon_bitmap: None,
@@ -240,59 +207,20 @@ impl EditDialog {
 
     /// DPI に合わせた入力欄のフォント。
     fn update_font(&mut self) {
-        let s = window::scale(self.hwnd);
         // 描画と同じ字体 (スキンによる)
-        let family = crate::platform::wide::to_wide(
-            self.gfx.as_ref().map_or("Segoe UI", |g| g.font_family()),
-        );
-        // SAFETY: フォントの生成と差し替え (古いものは解放する)
-        unsafe {
-            let font = CreateFontW(
-                -(13.0 * s).round() as i32,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                PCWSTR(family.as_ptr()),
-            );
-            SendMessageW(
-                self.name_edit,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-            }
-            self.font = font;
-        }
+        let family = self.gfx.as_ref().map_or("Segoe UI", |g| g.font_family());
+        self.edit_style
+            .update_font(&[self.name_edit], window::scale(self.hwnd), family);
     }
 
     /// 入力欄を枠の内側 (縦中央) に置く。枠は Direct2D で描く。
     fn place_edit(&self) {
-        let s = window::scale(self.hwnd);
-        let f = self.name_frame();
-        let (x, y, w, h) = (f.x + 10.0, f.y + (f.h - EDIT_H) / 2.0, f.w - 20.0, EDIT_H);
-        // SAFETY: 子ウィンドウの移動
-        unsafe {
-            let _ = SetWindowPos(
-                self.name_edit,
-                None,
-                (x * s) as i32,
-                (y * s) as i32,
-                (w * s) as i32,
-                (h * s) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        textbox::place(
+            self.name_edit,
+            self.name_frame(),
+            window::scale(self.hwnd),
+            true,
+        );
     }
 
     fn load_icon(&mut self) {
@@ -321,16 +249,6 @@ impl EditDialog {
         }
     }
 
-    fn name_text(&self) -> String {
-        // SAFETY: 入力欄の文字列の取得
-        unsafe {
-            let len = GetWindowTextLengthW(self.name_edit) as usize;
-            let mut buf = vec![0u16; len + 1];
-            let n = GetWindowTextW(self.name_edit, &mut buf) as usize;
-            String::from_utf16_lossy(&buf[..n])
-        }
-    }
-
     fn finish(&mut self, ok: bool) {
         if self.finished {
             return;
@@ -338,7 +256,7 @@ impl EditDialog {
         self.finished = true;
         if ok {
             // 名前が空欄なら、パスから自動で付け直す
-            let name = self.name_text().trim().to_owned();
+            let name = textbox::text(self.name_edit);
             let name = if name.is_empty() {
                 crate::items::default_name(&self.path)
             } else {
@@ -529,16 +447,8 @@ impl Dialog for EditDialog {
                 // SAFETY: WM_DPICHANGED の lParam
                 unsafe { window::apply_suggested_rect(hwnd, lparam) };
             }
-            WM_CTLCOLOREDIT => {
-                // 入力欄を暗い配色にする
-                let hdc = HDC(wparam.0 as *mut _);
-                // SAFETY: 渡された DC への色設定
-                unsafe {
-                    SetTextColor(hdc, colorref(ui::pal().text));
-                    SetBkColor(hdc, colorref(ui::pal().control));
-                }
-                return Some(LRESULT(self.edit_brush.0 as isize));
-            }
+            // 入力欄を画面の配色にする
+            WM_CTLCOLOREDIT => return Some(self.edit_style.on_ctl_color(wparam)),
             WM_COMMAND if (wparam.0 & 0xFFFF) == EDIT_ID => {
                 // フォーカスの出入りで枠の色を変える
                 self.invalidate();
@@ -625,45 +535,12 @@ impl Dialog for EditDialog {
             },
             WM_CLOSE => self.finish(false),
             WM_DESTROY => {
-                // SAFETY: このダイアログで作った GDI 資源の解放
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(self.font.0));
-                    let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
-                }
+                // このダイアログで作った字体と背景のブラシを解放する
+                self.edit_style.release();
                 return None;
             }
             _ => return None,
         }
         Some(LRESULT(0))
-    }
-}
-
-fn colorref(c: Color) -> COLORREF {
-    let to = |v: f32| (v * 255.0).round() as u32;
-    COLORREF(to(c.0) | (to(c.1) << 8) | (to(c.2) << 16))
-}
-
-/// 名前の入力欄で押された Enter / Esc を、ダイアログの保存・キャンセルとして親へ回す。
-unsafe extern "system" fn edit_keys(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    parent: usize,
-) -> LRESULT {
-    let key = wparam.0 as u16;
-    let is_action = key == VK_RETURN.0 || key == VK_ESCAPE.0;
-    // SAFETY: 親ウィンドウへの転送と既定処理
-    unsafe {
-        match msg {
-            WM_KEYDOWN if is_action => {
-                let _ = PostMessageW(Some(HWND(parent as *mut _)), WM_KEYDOWN, wparam, LPARAM(0));
-                LRESULT(0)
-            }
-            // 対応する WM_CHAR ('\r' と Esc) は捨てて、警告音を鳴らさない
-            WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B => LRESULT(0),
-            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
-        }
     }
 }

@@ -361,8 +361,7 @@ struct SettingsDialog {
     outputs: Vec<crate::platform::audio::Output>,
     /// 出力先 A・B の表示名の入力欄 (Windows 標準の EDIT) と、その字体・背景
     name_edits: [HWND; 2],
-    edit_font: windows::Win32::Graphics::Gdi::HFONT,
-    edit_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    edit_style: crate::textbox::EditStyle,
 }
 
 impl SettingsDialog {
@@ -405,13 +404,7 @@ impl SettingsDialog {
             drives: crate::monitor::available_drives(),
             outputs: crate::platform::audio::outputs(),
             name_edits,
-            edit_font: Default::default(),
-            // SAFETY: 入力欄の背景のブラシ (閉じる時に解放する)
-            edit_brush: unsafe {
-                windows::Win32::Graphics::Gdi::CreateSolidBrush(crate::textbox::colorref(
-                    ui::pal().control,
-                ))
-            },
+            edit_style: crate::textbox::EditStyle::new(),
         };
         dialog.update_edit_font();
         dialog
@@ -975,11 +968,8 @@ impl SettingsDialog {
             .gfx
             .as_ref()
             .map_or("Segoe UI".to_owned(), |g| g.font_family().to_owned());
-        let font = crate::textbox::font(window::scale(self.hwnd), &family);
-        for e in self.name_edits {
-            crate::textbox::set_font(e, font);
-        }
-        crate::textbox::delete_font(std::mem::replace(&mut self.edit_font, font));
+        self.edit_style
+            .update_font(&self.name_edits, window::scale(self.hwnd), &family);
     }
 
     /// 情報エリアに表示するドライブか。選んでいない (自動) 時は固定ドライブ。
@@ -1419,13 +1409,7 @@ impl SettingsDialog {
         }
         dialog::close(self.hwnd);
         // 入力欄はダイアログと一緒に破棄されたので、字体と背景のブラシを解放する
-        crate::textbox::delete_font(std::mem::take(&mut self.edit_font));
-        // SAFETY: 自分で作ったブラシの解放
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
-                windows::Win32::Graphics::Gdi::HGDIOBJ(self.edit_brush.0),
-            );
-        }
+        self.edit_style.release();
     }
 
     // ───────────── 描画 ─────────────
@@ -1799,22 +1783,8 @@ impl Dialog for SettingsDialog {
                 }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
-            WM_CTLCOLOREDIT => {
-                // 入力欄を暗い配色にする
-                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-                // SAFETY: 渡された DC への色設定
-                unsafe {
-                    windows::Win32::Graphics::Gdi::SetTextColor(
-                        hdc,
-                        crate::textbox::colorref(ui::pal().text),
-                    );
-                    windows::Win32::Graphics::Gdi::SetBkColor(
-                        hdc,
-                        crate::textbox::colorref(ui::pal().control),
-                    );
-                }
-                return Some(LRESULT(self.edit_brush.0 as isize));
-            }
+            // 入力欄を画面の配色にする
+            WM_CTLCOLOREDIT => return Some(self.edit_style.on_ctl_color(wparam)),
             WM_SIZE => {
                 let (w, h) = window::client_size(lparam);
                 if let Some(g) = &self.gfx {
