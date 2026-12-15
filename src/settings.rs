@@ -25,11 +25,14 @@ use crate::appearance::Look;
 use crate::color::{self, Hsv};
 use crate::config::{BUTTON_COLORS, Backdrop, ButtonShape, ItemButtonSettings, Rgb, Settings};
 use crate::dialog::{self, Dialog};
+
+mod picker;
 use crate::platform::icon::Pixels;
 use crate::platform::shadow;
 use crate::platform::window;
 use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
 use crate::ui::{self, State};
+use picker::{ColorTarget, Picker};
 
 /// 設定画面が閉じた (wParam: OK なら 1)。結果は [`take_result`] で受け取る。
 pub const WM_APP_SETTINGS: u32 = WM_APP + 14;
@@ -41,8 +44,6 @@ const MARGIN: f32 = 24.0;
 const ROW: f32 = 44.0;
 const CTRL_H: f32 = 30.0;
 const FOOTER: f32 = 60.0;
-const PICKER_W: f32 = 268.0;
-const SV_H: f32 = 150.0;
 /// 出力先の表示名の入力欄の子ウィンドウ ID (A・B の順)
 const NAME_EDIT_ID: usize = 200;
 /// 出力先の選択メニューの「選択しない」のコマンド ID (デバイスは 1 から)
@@ -199,22 +200,6 @@ impl T {
     fn is_slider(self) -> bool {
         matches!(self, T::ShadowOpacity | T::Transparency | T::Blur | T::Tint)
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum ColorTarget {
-    /// ボタンの背景色 (色番号)
-    Button(usize),
-    Text,
-}
-
-struct Picker {
-    target: ColorTarget,
-    hsv: Hsv,
-    /// 色見本の位置 (クライアント座標)。パネルはこの近くに開く
-    anchor: Rect,
-    sv: Option<(u64, f32, ID2D1Bitmap)>,
-    hue: Option<(u64, ID2D1Bitmap)>,
 }
 
 struct Drag {
@@ -697,45 +682,6 @@ impl SettingsDialog {
         Rect::new(r.x, r.y + TAB_BAR_H - self.scroll, r.w, r.h)
     }
 
-    fn picker_rects(&self) -> Option<Vec<(T, Rect)>> {
-        let p = self.picker.as_ref()?;
-        let h = 12.0 + SV_H + 10.0 + 16.0 + 12.0 + 24.0 * 2.0 + 8.0 + 12.0 + 32.0 + 12.0;
-        let mut x = (p.anchor.x + p.anchor.w - PICKER_W).max(8.0);
-        x = x.min(self.width - PICKER_W - 8.0).max(8.0);
-        let below = p.anchor.y + p.anchor.h + 6.0;
-        let y = if below + h <= self.height - 8.0 {
-            below
-        } else {
-            (p.anchor.y - 6.0 - h).max(8.0)
-        };
-        let inner = PICKER_W - 24.0;
-        let mut v = vec![(T::PickPanel, Rect::new(x, y, PICKER_W, h))];
-        v.push((T::PickSv, Rect::new(x + 12.0, y + 12.0, inner, SV_H)));
-        v.push((
-            T::PickHue,
-            Rect::new(x + 12.0, y + 22.0 + SV_H, inner, 16.0),
-        ));
-        let cell = (inner - 5.0 * 8.0) / 6.0;
-        let py = y + 22.0 + SV_H + 16.0 + 12.0;
-        for i in 0..color::PRESETS.len() {
-            let (c, r) = (i % 6, i / 6);
-            v.push((
-                T::Preset(i),
-                Rect::new(
-                    x + 12.0 + c as f32 * (cell + 8.0),
-                    py + r as f32 * 32.0,
-                    cell,
-                    24.0,
-                ),
-            ));
-        }
-        v.push((
-            T::PickClose,
-            Rect::new(x + PICKER_W - 12.0 - 90.0, y + h - 12.0 - 32.0, 90.0, 32.0),
-        ));
-        Some(v)
-    }
-
     fn hit(&self, x: f32, y: f32) -> Option<T> {
         if let Some(rects) = self.picker_rects() {
             // 色の選択パネルを開いている間は、パネル内だけを操作対象にする (外は None で閉じる)
@@ -1147,59 +1093,6 @@ impl SettingsDialog {
             // 本体も描き直させる (スキンは UI スレッド全体で共通)
             self.preview_look();
         }
-    }
-
-    fn target_color(&self, target: ColorTarget) -> Rgb {
-        match target {
-            ColorTarget::Button(i) => self.draft.item_button.color(i),
-            ColorTarget::Text => self.draft.item_button.text_color,
-        }
-    }
-
-    fn open_picker(&mut self, target: ColorTarget, anchor: Rect) {
-        self.picker = Some(Picker {
-            target,
-            hsv: color::to_hsv(self.target_color(target)),
-            anchor,
-            sv: None,
-            hue: None,
-        });
-    }
-
-    fn set_picked(&mut self, c: Rgb, hsv: Option<Hsv>) {
-        let Some(p) = &mut self.picker else { return };
-        p.hsv = hsv.unwrap_or_else(|| {
-            // 色見本で選んだ無彩色は色相を保つ
-            let mut h = color::to_hsv(c);
-            if h.s == 0.0 {
-                h.h = p.hsv.h;
-            }
-            h
-        });
-        match p.target {
-            ColorTarget::Button(i) => self.draft.item_button.set_color(i, c),
-            ColorTarget::Text => self.draft.item_button.text_color = c,
-        }
-    }
-
-    fn drag_picker(&mut self, t: T, x: f32, y: f32) {
-        let Some(rects) = self.picker_rects() else {
-            return;
-        };
-        let Some(r) = rects.iter().find(|(c, _)| *c == t).map(|(_, r)| *r) else {
-            return;
-        };
-        let Some(p) = &self.picker else { return };
-        let mut hsv = p.hsv;
-        match t {
-            T::PickSv => {
-                hsv.s = ((x - r.x) / r.w).clamp(0.0, 1.0);
-                hsv.v = 1.0 - ((y - r.y) / r.h).clamp(0.0, 1.0);
-            }
-            T::PickHue => hsv.h = ((x - r.x) / r.w).clamp(0.0, 0.9999) * 360.0,
-            _ => return,
-        }
-        self.set_picked(color::to_rgb(hsv), Some(hsv));
     }
 
     // ───────────── 入力 ─────────────
@@ -1659,74 +1552,6 @@ impl SettingsDialog {
         gfx.stroke_round(r, ui::rad(8.0), ui::pal().border, 1.0);
     }
 
-    fn draw_picker(&self) {
-        let (Some(rects), Some(p), Some(gfx)) = (self.picker_rects(), &self.picker, &self.gfx)
-        else {
-            return;
-        };
-        let panel = rects[0].1;
-        gfx.fill_round(
-            Rect::new(panel.x + 2.0, panel.y + 4.0, panel.w, panel.h),
-            ui::rad(10.0),
-            Color::rgba(0, 0, 0, 0x60),
-        );
-        gfx.fill_round(panel, ui::rad(10.0), ui::pal().panel);
-        gfx.stroke_round(panel, ui::rad(10.0), ui::pal().border, 1.0);
-        for (t, r) in &rects[1..] {
-            match t {
-                T::PickSv => {
-                    if let Some((_, _, b)) = &p.sv {
-                        gfx.bitmap(b, *r, 1.0);
-                    }
-                    let (cx, cy) = (r.x + p.hsv.s * r.w, r.y + (1.0 - p.hsv.v) * r.h);
-                    gfx.stroke_round(
-                        Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0),
-                        7.0,
-                        Color::rgba(0, 0, 0, 0xA0),
-                        3.0,
-                    );
-                    gfx.stroke_round(
-                        Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0),
-                        6.0,
-                        Color::rgba(255, 255, 255, 0xFF),
-                        2.0,
-                    );
-                }
-                T::PickHue => {
-                    if let Some((_, b)) = &p.hue {
-                        gfx.bitmap(b, *r, 1.0);
-                    }
-                    let cx = r.x + p.hsv.h / 360.0 * r.w;
-                    gfx.stroke_round(
-                        Rect::new(cx - 3.0, r.y - 3.0, 6.0, r.h + 6.0),
-                        3.0,
-                        Color::rgba(255, 255, 255, 0xFF),
-                        2.0,
-                    );
-                }
-                T::Preset(i) => {
-                    let c = color::PRESETS[*i];
-                    ui::swatch(gfx, *r, Color::rgba(c.0, c.1, c.2, 255), self.state(*t));
-                }
-                T::PickClose => ui::button(gfx, *r, "閉じる", false, self.state(*t)),
-                _ => {}
-            }
-        }
-        let c = self.target_color(p.target);
-        let close = rects.last().unwrap().1;
-        gfx.fill_round(
-            Rect::new(panel.x + 12.0, close.y + 4.0, 24.0, 24.0),
-            ui::rad(5.0),
-            Color::rgba(c.0, c.1, c.2, 255),
-        );
-        gfx.text(
-            &format!("R {}  G {}  B {}", c.0, c.1, c.2),
-            Rect::new(panel.x + 44.0, close.y, close.x - panel.x - 50.0, close.h),
-            ui::pal().muted,
-            TextStyle::Label,
-        );
-    }
-
     /// レンダーターゲットの世代や内容が変わったビットマップを作り直す。
     fn refresh_bitmaps(&mut self) {
         let Some(gfx) = &self.gfx else { return };
@@ -1746,28 +1571,7 @@ impl SettingsDialog {
             self.thumbnail = Some((generation, path.clone(), bitmap));
         }
         if let Some(p) = &mut self.picker {
-            let s = 2; // 高 DPI でも滑らかに見えるよう 2 倍の解像度で作る
-            if p.sv
-                .as_ref()
-                .is_none_or(|(g, h, _)| *g != generation || *h != p.hsv.h)
-            {
-                let (w, h) = ((PICKER_W as usize - 24) * s, SV_H as usize * s);
-                let pixels = Pixels {
-                    width: w as i32,
-                    height: h as i32,
-                    data: color::sv_plane(p.hsv.h, w, h),
-                };
-                p.sv = gfx.create_bitmap(&pixels).map(|b| (generation, p.hsv.h, b));
-            }
-            if p.hue.as_ref().is_none_or(|(g, _)| *g != generation) {
-                let (w, h) = ((PICKER_W as usize - 24) * s, 16 * s);
-                let pixels = Pixels {
-                    width: w as i32,
-                    height: h as i32,
-                    data: color::hue_strip(w, h),
-                };
-                p.hue = gfx.create_bitmap(&pixels).map(|b| (generation, b));
-            }
+            p.refresh_bitmaps(gfx);
         }
     }
 }
