@@ -2,8 +2,14 @@
 //!
 //! 座標は特記しない限りクライアント領域の DIP。アイテムの位置は「コンテンツ座標」
 //! (1 ページ目のアイテム領域の左上原点。複数ページの時はアイテムを横に長い 1 本の帯として並べる) で持ち、
-//! 描画時に表示中の横位置 (`view_x`) を引く。
+//! 描画時に表示中の横位置 ([`pager::Pager::view_x`]) を引く。
 //! アニメーションは描画のたびに目標値へ指数的に近づけ、動いている間だけ次のフレームを要求する。
+//!
+//! 機能ごとの状態と処理は子モジュールに分ける ([`App`] のメソッドも各モジュールで実装する)。
+//! - [`pager`] — ページの並び・横位置とページ送り (矢印・ホイール・スワイプ)
+//! - [`focus`] — 前面化のやり直しと自動非表示
+//! - [`info`] — 上部の情報エリア
+//! - [`output`] — 下部のオーディオ出力の切り替え
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +41,16 @@ use crate::render::{CachedBitmap, Gfx, Rect, TextStyle};
 use crate::services::IconLoader;
 use crate::{items, layout};
 
+mod focus;
+mod info;
+mod output;
+mod pager;
+
+use focus::Focus;
+use info::InfoArea;
+use output::OutputSwitch;
+use pager::{Pager, Swipe};
+
 // ───────────── 定数 ─────────────
 
 pub const WM_APP_SHOW: u32 = WM_APP + 10;
@@ -57,11 +73,7 @@ const TIMER_DWELL: usize = 5;
 const DWELL_MS: u32 = 450;
 /// 情報エリアの更新 (表示中だけ、毎秒ちょうどに)
 const TIMER_CLOCK: usize = 6;
-/// 情報エリアを置いてもアイテム領域にこれだけ残らない高さでは、情報エリアを出さない
-const MIN_LAUNCHER_H: f32 = 56.0;
 const WATCH_INTERVAL_MS: u32 = 500;
-const RETRY_INTERVAL_MS: u32 = 120;
-const MAX_RETRIES: u32 = 3;
 
 const TOP_BAR: f32 = 40.0;
 const FOOTER: f32 = 40.0;
@@ -78,18 +90,8 @@ const DRAG_THRESHOLD: f32 = 6.0;
 const DWELL_MARGIN: f32 = 24.0;
 /// ページ切替 (矢印・ページの点) の帯の高さ。複数ページの時だけアイテム領域の下に置く
 const PAGER_H: f32 = 24.0;
-/// スワイプでページを送る距離 (ウィンドウ幅に対する割合) と、素早く払った時の距離・時間
-const SWIPE_RATIO: f32 = 0.2;
-const FLICK_DISTANCE: f32 = 30.0;
-const FLICK_TIME: Duration = Duration::from_millis(300);
-/// ホイールでページを送った後、次の送りを受け付けるまでの間 (連続入力でページを飛ばさない)
-const WHEEL_COOLDOWN: Duration = Duration::from_millis(280);
-/// 復帰直後のフォーカス遷移を「フォーカス喪失」と誤判定しないための猶予
-const RESTORE_GRACE: Duration = Duration::from_millis(400);
 /// 位置とスクロールのアニメーションの時定数 (秒)。約 4 倍の時間でほぼ収束する
 const MOVE_TAU: f32 = 0.045;
-/// ページ切替のスライドの時定数 (約 180 ms で収束)
-const PAGE_TAU: f32 = 0.045;
 const FALLBACK_ICON_ID: u64 = 0;
 const FOOTER_HINT: &str = "ドラッグ＆ドロップで追加できます";
 
@@ -131,15 +133,6 @@ enum Hit {
     PagePrev,
     PageNext,
     PageDot(usize),
-}
-
-/// 背景を左右にドラッグしてページを切り替える操作。
-struct Swipe {
-    start_x: f32,
-    start_view: f32,
-    started: Instant,
-    /// しきい値を超えて動かした (超えなければ何もしない)
-    moved: bool,
 }
 
 struct Press {
@@ -216,18 +209,8 @@ pub struct App {
     height: f32,
     slots: Vec<(u64, Rect)>,
     cell: Cell,
-    /// 1 ページの件数・ページ数・表示中のページ
-    per_page: usize,
-    pages: usize,
-    page: usize,
-    /// 表示列数・1 列の幅・1 列の行数・帯全体の列数 (ページの位置を決める)
-    columns: usize,
-    column_w: f32,
-    rows: usize,
-    total_columns: usize,
-    /// 表示中の横位置 (コンテンツ座標) と目標 ([`App::page_x`])
-    view_x: f32,
-    view_target: f32,
+    /// ページの並びと表示中の横位置
+    pager: Pager,
     swipe: Option<Swipe>,
     wheel_acc: i32,
     last_flip: Instant,
@@ -245,36 +228,18 @@ pub struct App {
     pinned: bool,
     modal: u32,
     settings_open: bool,
-    shown_at: Instant,
-    /// 復帰直後の猶予中に前面を奪われた。猶予の終わりに取り戻す
-    reclaim_focus: bool,
-    /// 表示してから一度でもアクティブになったか
-    activated: bool,
-    /// 前面化に失敗した時の前面ウィンドウ。アクティブになるまでは、前面がこれのままなら隠さない
-    /// (管理者権限のアプリが前面の時など。出た瞬間に消えないように)
-    fg_baseline: isize,
-    retries: u32,
-    /// 前面化に失敗したので最前面に置いている
-    topmost: bool,
+    /// 表示・前面化の経過
+    focus: Focus,
     exiting: bool,
     footer: Option<String>,
     /// アイコンを取得している画素サイズ (ボタンの形と DPI で決まる)
     icon_px: i32,
     /// 起動時に要求したアイコンのうち、まだ届いていない件数 (揃ったら所要時間をログへ書いて None)
     startup_icons: Option<usize>,
-    /// 情報エリアの収集 (表示しない設定なら None) と、描画に使う最新の写し
-    monitor: Option<crate::monitor::Monitor>,
-    stats: crate::monitor::Stats,
-    dash: layout::Dash,
-    /// Hi-Fi スキンの情報エリアの配置
-    hifi_dash: layout::HiFiDash,
-    /// 情報エリアの高さ (出さない時は 0)
-    info_h: f32,
-    /// オーディオ出力の切り替え (表示しない設定なら None) と、表示用の状態
-    audio: Option<crate::platform::audio::Audio>,
-    audio_current: Option<String>,
-    audio_available: [bool; 2],
-    audio_names: [String; 2],
+    /// 上部の情報エリア
+    info: InfoArea,
+    /// 下部のオーディオ出力の切り替え
+    output: OutputSwitch,
     /// シンプルモード (v2.3.0 相当の表示)。Ctrl を押しながらデスクトップをダブルクリックして
     /// 呼び出した時だけ。保存した設定は変えず、次に別の方法で呼び出すと元の表示に戻る
     simple: bool,
@@ -310,15 +275,7 @@ impl App {
             height: 0.0,
             slots: Vec::new(),
             cell: Cell::WIDE,
-            per_page: 1,
-            pages: 1,
-            page: 0,
-            columns: 1,
-            column_w: 0.0,
-            rows: 1,
-            total_columns: 0,
-            view_x: 0.0,
-            view_target: 0.0,
+            pager: Pager::default(),
             swipe: None,
             wheel_acc: 0,
             last_flip: Instant::now(),
@@ -333,26 +290,14 @@ impl App {
             pinned: false,
             modal: 0,
             settings_open: false,
-            shown_at: Instant::now(),
-            reclaim_focus: false,
-            activated: false,
-            fg_baseline: 0,
-            retries: 0,
-            topmost: false,
+            focus: Focus::default(),
             exiting: false,
             footer: None,
             icon_px,
             // 全アイテム + 取得失敗時のアイコン
             startup_icons: Some(config.items.len() + 1),
-            monitor,
-            stats: Default::default(),
-            dash: layout::dashboard(0.0, 0),
-            hifi_dash: layout::hifi_dashboard(0.0, 1),
-            info_h: 0.0,
-            audio: None,
-            audio_current: None,
-            audio_available: [false; 2],
-            audio_names: Default::default(),
+            info: InfoArea::new(monitor),
+            output: OutputSwitch::default(),
             simple: false,
         });
         for item in config.items {
@@ -463,13 +408,13 @@ impl App {
         self.ensure_on_screen();
         if !self.settings.window.remember_page {
             // 呼び出し時は 1 ページ目から (スライドさせずに切り替える)
-            self.page = 0;
-            self.view_target = 0.0;
-            self.view_x = 0.0;
+            self.pager.page = 0;
+            self.pager.view_target = 0.0;
+            self.pager.view_x = 0.0;
         }
-        self.shown_at = Instant::now();
-        self.reclaim_focus = false;
-        self.activated = false;
+        self.focus.shown_at = Instant::now();
+        self.focus.reclaim_focus = false;
+        self.focus.activated = false;
         // SAFETY: 前面ウィンドウの参照と自分のウィンドウの表示
         let (before, ok) = unsafe {
             let before = GetForegroundWindow();
@@ -494,55 +439,6 @@ impl App {
         self.set_timer(TIMER_WATCH, WATCH_INTERVAL_MS);
         self.tick_dashboard();
         self.invalidate();
-    }
-
-    /// 前面化できなかった。最前面に置いて見えるようにし、何回かやり直す。
-    /// `baseline` が前面のままの間は見張りでも隠さない (クリックすれば普通に使える)。
-    fn foreground_failed(&mut self, baseline: HWND) {
-        self.activated = false;
-        self.fg_baseline = baseline.0 as isize;
-        self.retries = 0;
-        self.set_topmost(true);
-        self.set_timer(TIMER_RETRY, RETRY_INTERVAL_MS);
-    }
-
-    fn retry_foreground(&mut self) {
-        if self.activated || !self.is_visible() {
-            return;
-        }
-        self.retries += 1;
-        if foreground::force_foreground(self.hwnd) {
-            crate::log::write(&format!("前面化をやり直して成功 ({} 回目)", self.retries));
-            self.set_topmost(false);
-        } else if self.retries < MAX_RETRIES {
-            self.set_timer(TIMER_RETRY, RETRY_INTERVAL_MS);
-        } else {
-            crate::log::write(&format!(
-                "前面化できないため、最前面に表示してクリックを待つ (前面={})",
-                // SAFETY: 前面ウィンドウの参照
-                window_label(unsafe { GetForegroundWindow() })
-            ));
-        }
-    }
-
-    /// 前面化に失敗した間だけ最前面に置く (自分のウィンドウの Z 順は前面化の制限を受けない)。
-    fn set_topmost(&mut self, on: bool) {
-        if self.topmost == on {
-            return;
-        }
-        self.topmost = on;
-        // SAFETY: 自分のウィンドウの Z 順の変更
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
     }
 
     /// ウィンドウがどのモニターの作業領域にもほとんど入っていなければ (モニターを外した、
@@ -573,34 +469,6 @@ impl App {
             let _ = GetWindowRect(self.hwnd, &mut rc);
         }
         rc
-    }
-
-    /// 表示中の見張り。前面が他のアプリになっていれば隠す。
-    /// フォーカス喪失の通知 (WM_ACTIVATE) を、メニューやダイアログの表示中・リサイズ中・
-    /// 前面化の失敗などで取りこぼしても、ここで回収する。
-    fn watch(&mut self) {
-        if self.exiting || !self.is_visible() {
-            self.kill_timer(TIMER_WATCH);
-            return;
-        }
-        if self.keeps_shown()
-            || self.press.is_some()
-            || self.drag.is_some()
-            || self.reclaim_focus
-            || self.shown_at.elapsed() < RESTORE_GRACE * 2
-        {
-            return;
-        }
-        // SAFETY: 前面ウィンドウの参照
-        let fg = unsafe { GetForegroundWindow() };
-        // 切り替えの途中 (前面なし) と、自分のプロセスの窓 (ダイアログ・メニュー) は除く
-        if fg.is_invalid() || is_own_window(fg) {
-            return;
-        }
-        if !self.activated && fg.0 as isize == self.fg_baseline {
-            return;
-        }
-        self.hide(&format!("見張り: 前面が他のアプリ ({})", window_label(fg)));
     }
 
     /// デスクトップのダブルクリック位置 (物理座標) へ左上を合わせて復帰する。
@@ -699,52 +567,6 @@ impl App {
         }
     }
 
-    /// ピン留め中・ダイアログ表示中でなく、前面でもなければ非表示にする。
-    fn auto_hide(&mut self) {
-        if self.keeps_shown() || !self.is_visible() {
-            return;
-        }
-        let elapsed = self.shown_at.elapsed();
-        if elapsed < RESTORE_GRACE {
-            // 復帰直後のフォーカス遷移 (デスクトップのダブルクリックを Explorer が後から処理して
-            // 前面を取り返す等) はフォーカス喪失と見なさない。猶予の終わりに前面を取り戻す
-            crate::log::debug(&format!(
-                "復帰直後に非アクティブ化 ({} ms)。猶予後に前面を取り戻す",
-                elapsed.as_millis()
-            ));
-            self.reclaim_focus = true;
-            self.set_timer(
-                TIMER_GRACE,
-                (RESTORE_GRACE - elapsed).as_millis() as u32 + 1,
-            );
-            return;
-        }
-        if std::mem::take(&mut self.reclaim_focus) {
-            // SAFETY: 前面ウィンドウの参照と前面化
-            unsafe {
-                let fg = GetForegroundWindow();
-                if fg != self.hwnd {
-                    let ok = foreground::force_foreground(self.hwnd);
-                    crate::log::write(&format!(
-                        "復帰直後に前面を奪われたので取り戻す: {} (前面={})",
-                        if ok { "成功" } else { "失敗" },
-                        window_label(fg)
-                    ));
-                    if !ok {
-                        self.foreground_failed(fg);
-                    }
-                }
-            }
-            return;
-        }
-        // SAFETY: 前面ウィンドウの参照
-        let fg = unsafe { GetForegroundWindow() };
-        if fg == self.hwnd {
-            return;
-        }
-        self.hide(&format!("フォーカス喪失 (前面={})", window_label(fg)));
-    }
-
     fn exit(&mut self) {
         self.exiting = true;
         desktop::stop();
@@ -766,7 +588,7 @@ impl App {
 
     /// アイテム領域の上端 (上部の帯と情報エリアの下)。
     fn items_top(&self) -> f32 {
-        TOP_BAR + self.info_h
+        TOP_BAR + self.info.height
     }
 
     /// 上部の帯・情報エリア・下部の帯を除いた高さ (ページ切替の帯を含む)。
@@ -774,72 +596,14 @@ impl App {
         (self.height - self.items_top() - FOOTER).max(0.0)
     }
 
-    fn info_rect(&self) -> Rect {
-        Rect::new(0.0, TOP_BAR, self.width, self.info_h)
-    }
-
-    /// 情報エリアの配置と高さを、幅・項目数から決める。高さが足りなければ出さない。
-    fn update_dash(&mut self) {
-        if self.monitor.is_none() || self.simple {
-            self.info_h = 0.0;
-            return;
-        }
-        let height = if self.hifi() {
-            // Hi-Fi: 時計・CPU・GPU (取れれば)・ドライブ (あれば) の表示窓を横に並べる
-            let windows =
-                2 + self.stats.gpu.is_some() as usize + (self.stats.drive_slots > 0) as usize;
-            self.hifi_dash = layout::hifi_dashboard(self.width, windows);
-            self.hifi_dash.height
-        } else {
-            self.dash = layout::dashboard(self.width, self.stats.drive_slots);
-            self.dash.height
-        };
-        let room = self.height - TOP_BAR - FOOTER;
-        self.info_h = if room - height >= MIN_LAUNCHER_H {
-            height
-        } else {
-            0.0
-        };
-    }
-
-    /// 情報エリアの値を取り直して描き、次の秒の変わり目に再び呼ばれるようにする。
-    /// 項目数 (ドライブの増減・GPU の有無) が変われば並べ直す。
-    fn tick_dashboard(&mut self) {
-        // シンプルモードでは描かない (収集は続けるので、元の表示に戻すとすぐ履歴が見える)
-        let Some(monitor) = self.monitor.as_ref().filter(|_| !self.simple) else {
-            self.kill_timer(TIMER_CLOCK);
-            return;
-        };
-        let stats = monitor.snapshot();
-        let shape_changed = stats.drive_slots != self.stats.drive_slots
-            || stats.gpu.is_some() != self.stats.gpu.is_some();
-        self.stats = stats;
-        if shape_changed {
-            self.relayout(self.drag.is_some());
-        }
-        // SAFETY: 出力専用の呼び出し
-        let ms = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMilliseconds;
-        self.set_timer(TIMER_CLOCK, 1000 - ms.min(999) as u32 + 15);
-        self.invalidate();
-    }
-
     /// アイテムを並べる領域。複数ページの時は下端からページ切替の帯を除く。
     fn item_area(&self) -> Rect {
-        let pager = if self.pages > 1 { PAGER_H } else { 0.0 };
+        let pager = if self.pager.pages > 1 { PAGER_H } else { 0.0 };
         Rect::new(
             0.0,
             self.items_top(),
             self.width,
             (self.body_height() - pager).max(0.0),
-        )
-    }
-
-    fn pager_rect(&self) -> Rect {
-        Rect::new(
-            0.0,
-            self.items_top() + self.body_height() - PAGER_H,
-            self.width,
-            PAGER_H,
         )
     }
 
@@ -871,22 +635,9 @@ impl App {
             cell.row_h,
             cell.pad_y + cell.button_h,
         );
-        let rows = (per_page / columns).max(1);
-        // 並びが変わったら (リサイズなど)、表示中の左端にあったアイテムが見えるページへ
-        let anchor = self.first_visible_index();
-        let regrid = (per_page, columns) != (self.per_page, self.columns);
-        self.per_page = per_page;
-        self.pages = pages;
-        self.columns = columns;
-        self.column_w = column_w;
-        self.rows = rows;
-        self.total_columns = layout::total_columns(order.len(), rows);
-        self.page = if regrid {
-            layout::page_of_column(anchor / rows, columns, pages)
-        } else {
-            self.page.min(pages - 1)
-        };
-        let cells = layout::strip_cells(order.len(), columns, rows, pages > 1);
+        self.pager
+            .arrange(order.len(), per_page, pages, columns, column_w);
+        let cells = layout::strip_cells(order.len(), columns, self.pager.rows, pages > 1);
         self.slots.clear();
         for (&id, &(c, r)) in order.iter().zip(&cells) {
             let (x, y) = (c as f32 * column_w, r as f32 * cell.row_h);
@@ -901,177 +652,13 @@ impl App {
             self.slots.push((id, Rect::new(x, y, column_w, cell.row_h)));
         }
         if self.swipe.as_ref().is_none_or(|s| !s.moved) {
-            self.view_target = self.page_x(self.page);
+            self.pager.view_target = self.pager.page_x(self.pager.page);
         }
         if !animate {
-            self.view_x = self.view_target;
+            self.pager.view_x = self.pager.view_target;
         }
         self.animate_moves = animate;
         self.invalidate();
-    }
-
-    // ───────────── オーディオ出力 ─────────────
-
-    /// 設定に合わせて出力先の監視を始める・止める。
-    fn apply_audio(&mut self) {
-        let enabled = self.settings.audio.enabled;
-        if enabled && self.audio.is_none() {
-            self.audio = crate::platform::audio::Audio::new(self.hwnd, WM_APP_AUDIO);
-            if self.audio.is_none() {
-                crate::log::write("オーディオ出力の一覧を取得できません");
-            }
-        } else if !enabled {
-            self.audio = None;
-        }
-        self.refresh_audio();
-    }
-
-    /// いまの既定の出力先と、各切り替え先の接続状態・表示名を読み直す
-    /// (Windows 側での変更・切り替えの失敗のどちらでも、表示を実際の状態に合わせる)。
-    fn refresh_audio(&mut self) {
-        let Some(audio) = &self.audio else {
-            self.audio_current = None;
-            return;
-        };
-        self.audio_current = audio.default_output();
-        for (i, d) in self.settings.audio.devices.iter().enumerate() {
-            self.audio_available[i] = audio.is_available(&d.id);
-            self.audio_names[i] = if !d.name.is_empty() {
-                d.name.clone()
-            } else {
-                audio
-                    .name_of(&d.id)
-                    .map(|n| crate::platform::audio::short_name(&n))
-                    .unwrap_or_else(|| ["出力 A", "出力 B"][i].to_owned())
-            };
-        }
-        self.invalidate();
-    }
-
-    /// 出力先が設定されているか (どちらか一方でも)。
-    fn audio_configured(&self) -> bool {
-        self.settings.audio.devices.iter().any(|d| !d.id.is_empty())
-    }
-
-    /// 下部の出力先の切り替えの配置 (「OUTPUT」の位置と、各ボタン)。表示しない時は None。
-    /// 未設定の時はボタンを 1 つ (設定を開く) だけ返す。
-    fn audio_parts(&self) -> Option<(Rect, Vec<(Hit, Rect)>)> {
-        if self.simple {
-            return None;
-        }
-        self.audio.as_ref()?;
-        let gfx = &self.gfx;
-        let (h, y) = (24.0, self.height - 8.0 - 24.0);
-        let label_w = 62.0;
-        let names: Vec<(Hit, String)> = if self.audio_configured() {
-            (0..2)
-                .filter(|&i| !self.settings.audio.devices[i].id.is_empty())
-                .map(|i| (Hit::Audio(i), self.audio_names[i].clone()))
-                .collect()
-        } else {
-            vec![(Hit::AudioSetup, "出力デバイスを設定...".to_owned())]
-        };
-        let gap = 6.0;
-        let room = (self.width - 16.0 - label_w - gap * names.len() as f32).max(0.0);
-        let widths: Vec<f32> = names
-            .iter()
-            .map(|(_, n)| (gfx.measure_small(n) + 34.0).min(room / names.len() as f32))
-            .collect();
-        let total = label_w + widths.iter().map(|w| w + gap).sum::<f32>() - gap;
-        let mut x = ((self.width - total) / 2.0).max(8.0);
-        let label = Rect::new(x, y, label_w - 8.0, h);
-        x += label_w;
-        let buttons = names
-            .iter()
-            .zip(&widths)
-            .map(|((hit, _), &w)| {
-                let r = Rect::new(x, y, w, h);
-                x += w + gap;
-                (*hit, r)
-            })
-            .collect();
-        Some((label, buttons))
-    }
-
-    /// 出力先のボタンを押した。選ばれていない側なら切り替え、選ばれている側ならもう一方へ切り替える
-    /// (どちらを押しても 1 回で切り替わる)。
-    fn switch_audio(&mut self, i: usize) {
-        let Some(audio) = &self.audio else { return };
-        let devices = &self.settings.audio.devices;
-        let current = self.audio_current.as_deref();
-        let other = 1 - i;
-        let target = if current == Some(devices[i].id.as_str()) && !devices[other].id.is_empty() {
-            other
-        } else {
-            i
-        };
-        let (id, name) = (devices[target].id.clone(), self.audio_names[target].clone());
-        if current == Some(id.as_str()) {
-            return;
-        }
-        if !audio.is_available(&id) {
-            self.refresh_audio();
-            self.show_footer(&format!("{name} は接続されていません"));
-            return;
-        }
-        let ok = audio.set_default(&id);
-        self.refresh_audio();
-        if !ok {
-            self.show_footer("出力先を切り替えられませんでした (LaunchPanel.log を参照)");
-        }
-    }
-
-    // ───────────── ページ ─────────────
-
-    /// `page` へ切り替える (範囲外は端のページ)。スライドは描画のたびに進める。
-    fn go_page(&mut self, page: isize) {
-        if (self.view_target - self.view_x).abs() <= 0.3 && !self.animate_moves {
-            // 止まっていた所から動き始める。前回の描画からの経過時間で 1 フレーム目が
-            // 大きく跳ばないよう、時刻を取り直す
-            self.last_frame = Instant::now();
-        }
-        self.page = page.clamp(0, self.pages as isize - 1) as usize;
-        self.view_target = self.page_x(self.page);
-        self.invalidate();
-    }
-
-    /// `page` を表示する時の横位置 (コンテンツ座標)。最後のページは残りの列の分だけ進む。
-    fn page_x(&self, page: usize) -> f32 {
-        layout::page_offset(page, self.columns, self.total_columns) as f32 * self.column_w
-    }
-
-    /// 表示中のページの左上にあるアイテムの配列上の位置。
-    fn first_visible_index(&self) -> usize {
-        if self.pages <= 1 {
-            return 0;
-        }
-        layout::page_offset(self.page, self.columns, self.total_columns) * self.rows
-    }
-
-    /// `index` 番目のアイテムがあるページへ切り替える。
-    fn go_page_of(&mut self, index: usize) {
-        if self.pages > 1 {
-            let column = index / self.rows.max(1);
-            self.go_page(layout::page_of_column(column, self.columns, self.pages) as isize);
-        }
-    }
-
-    /// ページ切替の帯の部品 (前へ・次へ・各ページの点)。点が収まらない時は点を省き、番号を描く。
-    fn pager_parts(&self) -> (Rect, Rect, Option<Vec<Rect>>) {
-        let bar = self.pager_rect();
-        let (arrow_w, dot_w) = (30.0, 14.0);
-        let dots_w = self.pages as f32 * dot_w;
-        let fits = dots_w + (arrow_w + 8.0) * 2.0 <= bar.w - 16.0;
-        let middle_w = if fits { dots_w } else { 64.0 };
-        let left = (bar.w - middle_w) / 2.0;
-        let prev = Rect::new(left - 8.0 - arrow_w, bar.y + 2.0, arrow_w, bar.h - 4.0);
-        let next = Rect::new(left + middle_w + 8.0, bar.y + 2.0, arrow_w, bar.h - 4.0);
-        let dots = fits.then(|| {
-            (0..self.pages)
-                .map(|i| Rect::new(left + i as f32 * dot_w, bar.y, dot_w, bar.h))
-                .collect()
-        });
-        (prev, next, dots)
     }
 
     // ───────────── ヒットテスト ─────────────
@@ -1125,10 +712,10 @@ impl App {
         {
             return *hit;
         }
-        if self.info_h > 0.0 && self.info_rect().contains(x, y) {
+        if self.info.height > 0.0 && self.info_rect().contains(x, y) {
             return Hit::Info;
         }
-        if self.pages > 1 && self.pager_rect().contains(x, y) {
+        if self.pager.pages > 1 && self.pager_rect().contains(x, y) {
             let (prev, next, dots) = self.pager_parts();
             if prev.contains(x, y) {
                 return Hit::PagePrev;
@@ -1142,7 +729,7 @@ impl App {
             return Hit::Background;
         }
         if self.item_area().contains(x, y) {
-            let (cx, cy) = (x + self.view_x, y - self.items_top());
+            let (cx, cy) = (x + self.pager.view_x, y - self.items_top());
             for e in &self.entries {
                 if Rect::new(e.target.0, e.target.1, e.width, self.cell.button_h).contains(cx, cy) {
                     return Hit::Item(e.id);
@@ -1234,7 +821,7 @@ impl App {
             Hit::Item(id) => {
                 let Some(e) = self.entry(id) else { return };
                 let grab = (
-                    x - (e.pos.0 - self.view_x),
+                    x - (e.pos.0 - self.pager.view_x),
                     y - (self.items_top() + e.pos.1),
                 );
                 self.press = Some(Press {
@@ -1245,10 +832,10 @@ impl App {
                 // SAFETY: マウスキャプチャ
                 unsafe { SetCapture(self.hwnd) };
             }
-            Hit::Background | Hit::Info if self.pages > 1 => {
+            Hit::Background | Hit::Info if self.pager.pages > 1 => {
                 self.swipe = Some(Swipe {
                     start_x: x,
-                    start_view: self.view_x,
+                    start_view: self.pager.view_x,
                     started: Instant::now(),
                     moved: false,
                 });
@@ -1307,8 +894,8 @@ impl App {
             }
             Hit::Gear | Hit::AudioSetup => self.open_settings(),
             Hit::Audio(i) => self.switch_audio(i),
-            Hit::PagePrev => self.go_page(self.page as isize - 1),
-            Hit::PageNext => self.go_page(self.page as isize + 1),
+            Hit::PagePrev => self.go_page(self.pager.page as isize - 1),
+            Hit::PageNext => self.go_page(self.pager.page as isize + 1),
             Hit::PageDot(i) => self.go_page(i as isize),
             _ => {}
         }
@@ -1323,66 +910,9 @@ impl App {
             self.finish_drag();
         }
         if self.swipe.take().is_some() {
-            self.go_page(self.page as isize);
+            self.go_page(self.pager.page as isize);
         }
         self.press = None;
-    }
-
-    /// ホイール 1 ノッチで 1 ページ送る。`forward` が正なら次のページ (下・右回し)。
-    /// 細かい量で届く入力 (タッチパッド) は 1 ノッチ分たまってから送り、送った直後の入力は捨てる。
-    fn on_wheel(&mut self, forward: i32) {
-        if self.pages <= 1 || self.drag.is_some() || self.swipe.is_some() {
-            return;
-        }
-        if self.last_flip.elapsed() < WHEEL_COOLDOWN {
-            self.wheel_acc = 0;
-            return;
-        }
-        self.wheel_acc += forward;
-        if self.wheel_acc.abs() >= 120 {
-            let step = self.wheel_acc.signum() as isize;
-            self.wheel_acc = 0;
-            self.last_flip = Instant::now();
-            self.go_page(self.page as isize + step);
-        }
-    }
-
-    // ───────────── スワイプ ─────────────
-
-    fn update_swipe(&mut self, x: f32) {
-        let max = self.page_x(self.pages - 1);
-        let Some(s) = &mut self.swipe else { return };
-        let dx = x - s.start_x;
-        if !s.moved && dx.abs() < DRAG_THRESHOLD {
-            return;
-        }
-        s.moved = true;
-        let mut v = s.start_view - dx;
-        // 最初と最後のページの外は抵抗を付けて少しだけ動かす
-        if v < 0.0 {
-            v *= 0.3;
-        } else if v > max {
-            v = max + (v - max) * 0.3;
-        }
-        self.view_x = v;
-        self.view_target = v;
-        self.invalidate();
-    }
-
-    /// 指を離した時、十分動かしたか素早く払っていれば隣のページへ、そうでなければ元のページへ戻す。
-    fn finish_swipe(&mut self, x: f32) {
-        let Some(s) = self.swipe.take() else { return };
-        if !s.moved {
-            return;
-        }
-        let dx = x - s.start_x;
-        let flick = s.started.elapsed() < FLICK_TIME && dx.abs() >= FLICK_DISTANCE;
-        let step = if flick || dx.abs() >= self.width * SWIPE_RATIO {
-            -dx.signum() as isize
-        } else {
-            0
-        };
-        self.go_page(self.page as isize + step);
     }
 
     fn on_right_up(&mut self, x: f32, y: f32) {
@@ -1529,7 +1059,7 @@ impl App {
         drag.pointer = (x, y);
 
         // アイテム領域の左右端でしばらく止まると隣のページへ送る
-        let edge = if self.pages <= 1 || y < area.y || y >= area.y + area.h {
+        let edge = if self.pager.pages <= 1 || y < area.y || y >= area.y + area.h {
             0
         } else if x < area.x + DWELL_MARGIN {
             -1
@@ -1552,7 +1082,7 @@ impl App {
             self.invalidate();
             return;
         }
-        let (cx, cy) = (x + self.view_target, y - self.items_top());
+        let (cx, cy) = (x + self.pager.view_target, y - self.items_top());
         if let Some(&(target, slot)) = self.slots.iter().find(|(_, r)| r.contains(cx, cy)) {
             let drag = self.drag.as_mut().unwrap();
             if target != drag.id {
@@ -1573,8 +1103,8 @@ impl App {
             self.dwell = 0;
             return;
         };
-        let target = self.page as isize + self.dwell as isize;
-        if self.dwell == 0 || target < 0 || target >= self.pages as isize {
+        let target = self.pager.page as isize + self.dwell as isize;
+        if self.dwell == 0 || target < 0 || target >= self.pager.pages as isize {
             return;
         }
         self.go_page(target);
@@ -1591,7 +1121,7 @@ impl App {
         self.kill_timer(TIMER_DWELL);
         let changed = drag.order != self.entries.iter().map(|e| e.id).collect::<Vec<_>>();
         let floating = (
-            drag.pointer.0 - drag.grab.0 + self.view_x,
+            drag.pointer.0 - drag.grab.0 + self.pager.view_x,
             drag.pointer.1 - drag.grab.1 - self.items_top(),
         );
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == drag.id) {
@@ -1797,18 +1327,7 @@ impl App {
             self.reload_icons();
         }
         if old.dashboard != self.settings.dashboard {
-            let d = &self.settings.dashboard;
-            match (&self.monitor, d.enabled) {
-                (None, true) => {
-                    self.monitor = Some(crate::monitor::Monitor::start(d.drives.clone()))
-                }
-                (Some(_), false) => {
-                    self.monitor = None;
-                    self.stats = Default::default();
-                }
-                (Some(m), true) => m.set_drives(d.drives.clone()),
-                (None, false) => {}
-            }
+            self.info.apply_settings(&self.settings.dashboard);
         }
         if old.audio != self.settings.audio {
             self.apply_audio();
@@ -1914,14 +1433,8 @@ impl App {
                 self.animate_moves = false;
             }
         }
-        let dv = self.view_target - self.view_x;
-        if dv.abs() > 0.3 {
-            self.view_x += dv * (1.0 - (-dt / PAGE_TAU).exp());
-            moving = true;
-        } else {
-            self.view_x = self.view_target;
-        }
-        moving || self.drag.is_some()
+        let sliding = self.pager.step(dt);
+        moving || sliding || self.drag.is_some()
     }
 
     pub fn paint(&mut self) {
@@ -1942,7 +1455,7 @@ impl App {
                 &self.gfx,
                 self.width,
                 self.height,
-                TOP_BAR + self.info_h,
+                TOP_BAR + self.info.height,
                 self.height - FOOTER,
             );
         } else {
@@ -2002,13 +1515,25 @@ impl App {
         }
 
         // 情報エリア
-        if self.info_h > 0.0 {
+        if self.info.height > 0.0 {
             // SAFETY: 出力専用の呼び出し
             let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
             if hifi {
-                crate::hifi::dashboard(gfx, self.info_rect(), &self.hifi_dash, &self.stats, &now);
+                crate::hifi::dashboard(
+                    gfx,
+                    self.info_rect(),
+                    &self.info.hifi_dash,
+                    &self.info.stats,
+                    &now,
+                );
             } else {
-                crate::dashboard::draw(gfx, self.info_rect(), &self.dash, &self.stats, &now);
+                crate::dashboard::draw(
+                    gfx,
+                    self.info_rect(),
+                    &self.info.dash,
+                    &self.info.stats,
+                    &now,
+                );
             }
         }
 
@@ -2018,7 +1543,7 @@ impl App {
         let dragging = self.drag.as_ref().map(|d| d.id);
         for e in &self.entries {
             let r = Rect::new(
-                e.pos.0 - self.view_x,
+                e.pos.0 - self.pager.view_x,
                 area.y + e.pos.1,
                 e.width,
                 self.cell.button_h,
@@ -2031,7 +1556,7 @@ impl App {
             self.draw_button(e, r, hovered, if faded { 0.35 } else { 1.0 });
         }
         gfx.pop_clip();
-        if self.pages > 1 {
+        if self.pager.pages > 1 {
             self.draw_pager();
         }
 
@@ -2054,9 +1579,9 @@ impl App {
                 .map(|(hit, r)| {
                     let (name, current, available) = match *hit {
                         Hit::Audio(i) => (
-                            self.audio_names[i].as_str(),
-                            self.audio_current.as_deref() == Some(ids[i].id.as_str()),
-                            self.audio_available[i],
+                            self.output.names[i].as_str(),
+                            self.output.current.as_deref() == Some(ids[i].id.as_str()),
+                            self.output.available[i],
                         ),
                         _ => ("出力デバイスを設定...", false, true),
                     };
@@ -2107,68 +1632,6 @@ impl App {
 
         if animating {
             self.invalidate();
-        }
-    }
-
-    /// ページ切替の帯 (前へ・ページの点・次へ)。点が収まらない幅では「現在 / 全体」を描く。
-    fn draw_pager(&self) {
-        let gfx = &self.gfx;
-        let skin = crate::skin::palette();
-        let (prev, next, dots) = self.pager_parts();
-        if self.hifi() {
-            // Hi-Fi: 矢印と点を彫り込んだくぼみに収める
-            crate::hifi::pager_well(
-                gfx,
-                Rect::new(
-                    prev.x - 2.0,
-                    prev.y - 1.0,
-                    next.x + next.w - prev.x + 4.0,
-                    prev.h + 2.0,
-                ),
-            );
-        }
-        for (r, hit, glyph, enabled) in [
-            (prev, Hit::PagePrev, "\u{E76B}", self.page > 0),
-            (next, Hit::PageNext, "\u{E76C}", self.page + 1 < self.pages),
-        ] {
-            if self.hover == hit && enabled {
-                crate::ui::pill(gfx, r, true);
-            }
-            let color = if enabled {
-                skin.overlay_text
-            } else {
-                skin.scrollbar.with_alpha(skin.scrollbar.3 * 0.5)
-            };
-            gfx.text(glyph, r, color, TextStyle::Glyph);
-        }
-        match dots {
-            Some(dots) => {
-                for (i, r) in dots.iter().enumerate() {
-                    let current = i == self.page;
-                    let d = if current || self.hover == Hit::PageDot(i) {
-                        7.0
-                    } else {
-                        5.0
-                    };
-                    let dot = Rect::new(r.x + (r.w - d) / 2.0, r.y + (r.h - d) / 2.0, d, d);
-                    let color = if current {
-                        skin.overlay_text
-                    } else {
-                        skin.scrollbar
-                    };
-                    gfx.fill_round(dot, d / 2.0, color);
-                }
-            }
-            None => {
-                let text = format!("{} / {}", self.page + 1, self.pages);
-                let left = prev.x + prev.w + 8.0;
-                gfx.text(
-                    &text,
-                    Rect::new(left, prev.y, next.x - 8.0 - left, prev.h),
-                    skin.overlay_text,
-                    TextStyle::Small,
-                );
-            }
         }
     }
 
@@ -2310,12 +1773,12 @@ impl App {
                     "WM_ACTIVATE {} (相手={}, 復帰から {} ms)",
                     wparam.0 & 0xFFFF,
                     window_label(HWND(lparam.0 as *mut _)),
-                    self.shown_at.elapsed().as_millis()
+                    self.focus.shown_at.elapsed().as_millis()
                 ));
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     self.auto_hide();
                 } else {
-                    self.activated = true;
+                    self.focus.activated = true;
                     self.set_topmost(false);
                 }
             }
