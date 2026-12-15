@@ -17,7 +17,7 @@ use crate::dialog::{self, Dialog, Surface};
 use crate::droptarget::{self, DROP_DONE, DROP_ENTER, DROP_LEAVE, WM_APP_DROP};
 use crate::platform::icon::{self, Pixels};
 use crate::platform::window;
-use crate::render::{CachedBitmap, Color, Rect, TextStyle};
+use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
 use crate::textbox;
 use crate::ui::{self, State};
 
@@ -273,6 +273,7 @@ impl EditDialog {
         dialog::close(self.hwnd);
     }
 
+    /// 1 フレームを描く: 名前の欄、パスの欄、ボタンの色、操作部品。
     fn draw(&mut self) {
         let Some(gfx) = &mut self.surface.gfx else {
             return;
@@ -284,9 +285,19 @@ impl EditDialog {
         let Some(gfx) = self.surface.gfx.as_ref() else {
             return;
         };
-        let cw = self.content_width();
         gfx.begin(ui::pal().bg);
+        self.draw_name(gfx);
+        self.draw_path(gfx);
+        self.draw_color_caption(gfx);
+        self.draw_controls(gfx);
+        if let Some(g) = &mut self.surface.gfx {
+            g.end();
+        }
+    }
 
+    /// 名前の見出し・入力欄の枠 (フォーカス中は強調)・説明。入力欄そのものは OS が描く。
+    fn draw_name(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "名前",
             Rect::new(MARGIN, 16.0, cw, 26.0),
@@ -313,7 +324,11 @@ impl EditDialog {
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
+    /// パスの見出し・アイコンとパスの欄 (ドロップを受け付ける間は強調)・説明。
+    fn draw_path(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "パスまたは URL",
             Rect::new(MARGIN, PATH_BOX_Y - 30.0, cw, 26.0),
@@ -356,7 +371,11 @@ impl EditDialog {
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
+    /// ボタンの色の見出しと、選んでいる色の名前。色見本は [`EditDialog::draw_controls`] で描く。
+    fn draw_color_caption(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "ボタンの色",
             Rect::new(MARGIN, COLOR_Y - 30.0, cw, 26.0),
@@ -372,7 +391,10 @@ impl EditDialog {
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
+    /// 操作部品: ファイル・フォルダーの選択、色見本 (選んでいる色は輪と印)、下部の帯の保存・キャンセル。
+    fn draw_controls(&self, gfx: &Gfx) {
         gfx.fill_rect(
             Rect::new(
                 0.0,
@@ -408,9 +430,6 @@ impl EditDialog {
                 T::Cancel => "キャンセル",
             };
             ui::button(gfx, r, label, t == T::Ok, st);
-        }
-        if let Some(g) = &mut self.surface.gfx {
-            g.end();
         }
     }
 }
