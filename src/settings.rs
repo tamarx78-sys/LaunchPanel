@@ -1546,7 +1546,7 @@ impl SettingsDialog {
         draw(
             gfx,
             button,
-            &format!("プレビュー ({})", crate::app::color_label(color)),
+            &format!("プレビュー ({})", crate::config::color_label(color)),
             self.icon_bitmap.as_ref().map(|(_, b)| b),
             &self.draft.item_button,
             color,

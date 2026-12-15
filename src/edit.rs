@@ -385,7 +385,7 @@ impl EditDialog {
         gfx.text(
             &format!(
                 "{} (それぞれの色は設定画面で変えられます)",
-                crate::app::color_label(self.color)
+                crate::config::color_label(self.color)
             ),
             Rect::new(MARGIN, COLOR_Y + SWATCH_H + 8.0, cw, 20.0),
             ui::pal().muted,
