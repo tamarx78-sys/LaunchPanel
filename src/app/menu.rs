@@ -153,18 +153,7 @@ impl App {
 /// メニュー用の色見本 (角を丸めた四角、枠付き、32bpp のアルファ付き)。破棄は呼び出し側。
 fn menu_swatch(c: Rgb, size: i32) -> Option<HBITMAP> {
     let size = size.max(8);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let info = crate::platform::icon::bgra_info(size, size);
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: 大きさを指定した DIB を作り、確保された画素バッファにだけ書く
     unsafe {
