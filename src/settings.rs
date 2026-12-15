@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::appearance::Look;
 use crate::color::{self, Hsv};
@@ -27,6 +27,7 @@ use crate::dialog::{self, Dialog, Surface};
 
 mod picker;
 use crate::platform::icon::Pixels;
+use crate::platform::menu::Popup;
 use crate::platform::shadow;
 use crate::platform::window;
 use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
@@ -804,55 +805,34 @@ impl SettingsDialog {
         }
     }
 
-    /// 出力先 `i` のデバイスを一覧から選ぶ。表示名が空なら、デバイス名の短い形を入れる。
-    fn choose_output(&mut self, i: usize, anchor: Rect) {
+    /// メニューを `anchor` (クライアント座標の枠) の左下に出し、選ばれたコマンド ID を返す。
+    fn popup_below(&self, menu: &Popup, anchor: Rect) -> usize {
         let s = window::scale(self.hwnd);
         let mut pt = POINT {
             x: (anchor.x * s) as i32,
             y: ((anchor.y + anchor.h) * s) as i32,
         };
-        let current = self.draft.audio.devices[i].id.clone();
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
+        // SAFETY: 自分のウィンドウのクライアント座標をスクリーン座標にする
+        unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (n, o) in self.outputs.iter().enumerate() {
-                let flags = if o.id == current {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let label = crate::platform::wide::to_wide(&o.name);
-                // コマンド ID 0 は「選ばなかった」なので 1 から
-                let _ = AppendMenuW(menu, flags, n + 1, PCWSTR(label.as_ptr()));
-            }
-            if self.outputs.is_empty() {
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | MF_GRAYED,
-                    0,
-                    w!("接続中の再生デバイスがありません"),
-                );
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let none = if current.is_empty() {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(menu, none, NO_DEVICE_COMMAND, w!("選択しない"));
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
-        };
+        }
+        menu.track(self.hwnd, pt, TPM_LEFTALIGN | TPM_TOPALIGN)
+    }
+
+    /// 出力先 `i` のデバイスを一覧から選ぶ。表示名が空なら、デバイス名の短い形を入れる。
+    fn choose_output(&mut self, i: usize, anchor: Rect) {
+        let current = self.draft.audio.devices[i].id.clone();
+        let Some(menu) = Popup::new() else { return };
+        for (n, o) in self.outputs.iter().enumerate() {
+            // コマンド ID 0 は「選ばなかった」なので 1 から
+            menu.item(n + 1, &o.name, o.id == current);
+        }
+        if self.outputs.is_empty() {
+            menu.note("接続中の再生デバイスがありません");
+        }
+        menu.separator();
+        menu.item(NO_DEVICE_COMMAND, "選択しない", current.is_empty());
+        let cmd = self.popup_below(&menu, anchor);
         if cmd == NO_DEVICE_COMMAND {
             self.draft.audio.devices[i].id.clear();
         } else if let Some(o) = cmd.checked_sub(1).and_then(|n| self.outputs.get(n)) {
@@ -1000,39 +980,19 @@ impl SettingsDialog {
     }
 
     fn choose_key(&mut self, anchor: Rect) {
-        let s = window::scale(self.hwnd);
-        let mut pt = POINT {
-            x: (anchor.x * s) as i32,
-            y: ((anchor.y + anchor.h) * s) as i32,
-        };
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (i, c) in ('A'..='Z').enumerate() {
-                // 9 文字ごとに列を分けて、縦に長くなりすぎないようにする
-                let mut flags = MF_STRING;
-                if i > 0 && i % 9 == 0 {
-                    flags |= MF_MENUBARBREAK;
-                }
-                if c == self.draft.hotkey.key {
-                    flags |= MF_CHECKED;
-                }
-                let label = crate::platform::wide::to_wide(&c.to_string());
-                let _ = AppendMenuW(menu, flags, c as usize, PCWSTR(label.as_ptr()));
+        let Some(menu) = Popup::new() else { return };
+        for (i, c) in ('A'..='Z').enumerate() {
+            let mut flags = MENU_ITEM_FLAGS(0);
+            // 9 文字ごとに列を分けて、縦に長くなりすぎないようにする
+            if i > 0 && i % 9 == 0 {
+                flags |= MF_MENUBARBREAK;
             }
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as u32
-        };
+            if c == self.draft.hotkey.key {
+                flags |= MF_CHECKED;
+            }
+            menu.item_flags(c as usize, &c.to_string(), flags);
+        }
+        let cmd = self.popup_below(&menu, anchor) as u32;
         if let Some(c) = char::from_u32(cmd).filter(char::is_ascii_uppercase) {
             self.draft.hotkey.key = c;
         }
@@ -1045,37 +1005,13 @@ impl SettingsDialog {
 
     /// スキンを一覧から選ぶ。選んだらすぐに全画面へ試し表示する。
     fn choose_skin(&mut self, anchor: Rect) {
-        let s = window::scale(self.hwnd);
-        let mut pt = POINT {
-            x: (anchor.x * s) as i32,
-            y: ((anchor.y + anchor.h) * s) as i32,
-        };
         let current = self.skin().id;
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (i, skin) in crate::skin::SKINS.iter().enumerate() {
-                let mut flags = MF_STRING;
-                if skin.id == current {
-                    flags |= MF_CHECKED;
-                }
-                let label = crate::platform::wide::to_wide(skin.name);
-                // コマンド ID 0 は「選ばなかった」なので 1 から
-                let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(label.as_ptr()));
-            }
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
-        };
+        let Some(menu) = Popup::new() else { return };
+        for (i, skin) in crate::skin::SKINS.iter().enumerate() {
+            // コマンド ID 0 は「選ばなかった」なので 1 から
+            menu.item(i + 1, skin.name, skin.id == current);
+        }
+        let cmd = self.popup_below(&menu, anchor);
         if let Some(skin) = cmd.checked_sub(1).and_then(|i| crate::skin::SKINS.get(i)) {
             self.draft.skin = skin.id.to_owned();
             crate::skin::set(skin.id);

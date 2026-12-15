@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::config::color_label;
+use crate::platform::menu::Popup;
 
 /// 右クリックメニューで選ばれた操作。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,54 +81,36 @@ impl App {
         let current_color = self.entries[index].item.color;
         let mut pt = POINT::default();
         let mut swatches = Vec::new();
-        let append = |menu: HMENU, flags: MENU_ITEM_FLAGS, command: ItemCommand, text: PCWSTR| {
-            // SAFETY: 関数内で作ったメニューへの項目の追加
-            unsafe {
-                let _ = AppendMenuW(menu, MF_STRING | flags, command.id() as usize, text);
-            }
+        let menu = Popup::new()?;
+        let item = |command: ItemCommand, text: &str, enabled: bool| {
+            let flags = if enabled { MF_ENABLED } else { MF_GRAYED };
+            menu.item_flags(command.id() as usize, text, flags);
         };
-        // SAFETY: メニューと色見本のビットマップは関数内で生成・破棄する
-        let cmd = unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            append(menu, MF_ENABLED, ItemCommand::Edit, w!("編集..."));
-            append(menu, MF_ENABLED, ItemCommand::Delete, w!("削除"));
-            // ボタンの色 (標準 + グループの色)
-            if let Some(colors) = self.color_submenu(current_color, &mut swatches) {
-                let _ = AppendMenuW(menu, MF_POPUP, colors.0 as usize, w!("ボタンの色"));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let enabled = |on: bool| if on { MF_ENABLED } else { MF_GRAYED };
-            append(
-                menu,
-                enabled(index > 0),
-                ItemCommand::MoveUp,
-                w!("上へ移動"),
-            );
-            append(
-                menu,
-                enabled(index < last),
-                ItemCommand::MoveDown,
-                w!("下へ移動"),
-            );
+        item(ItemCommand::Edit, "編集...", true);
+        item(ItemCommand::Delete, "削除", true);
+        // ボタンの色 (標準 + グループの色)
+        if let Some(colors) = self.color_submenu(current_color, &mut swatches) {
+            menu.submenu(colors, "ボタンの色");
+        }
+        menu.separator();
+        item(ItemCommand::MoveUp, "上へ移動", index > 0);
+        item(ItemCommand::MoveDown, "下へ移動", index < last);
+        // SAFETY: カーソル位置の取得
+        unsafe {
             let _ = GetCursorPos(&mut pt);
-            self.modal += 1;
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            self.modal -= 1;
-            let _ = DestroyMenu(menu);
-            for b in swatches {
+        }
+        self.modal += 1;
+        let cmd = menu.track(self.hwnd, pt, TPM_RIGHTBUTTON);
+        self.modal -= 1;
+        // 色見本のビットマップはメニューを破棄してから消す
+        drop(menu);
+        for b in swatches {
+            // SAFETY: color_submenu で作ったビットマップ
+            unsafe {
                 let _ = DeleteObject(HGDIOBJ(b.0));
             }
-            cmd.0
-        };
-        ItemCommand::from_id(cmd)
+        }
+        ItemCommand::from_id(cmd as i32)
     }
 
     /// 「ボタンの色」のサブメニュー。色見本付きで、`current` の色に印を付ける。
