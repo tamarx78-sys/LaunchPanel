@@ -13,6 +13,7 @@
 //! - [`pointer`](mod@pointer) — マウス (タッチ) 操作の振り分けと途中経過
 //! - [`drag`] — ドラッグでの並び替え
 //! - [`resize`] — 端を掴んだリサイズ
+//! - [`paint`] — 描画とアニメーションの進行
 
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,7 @@ mod focus;
 mod info;
 mod output;
 mod pager;
+mod paint;
 mod pointer;
 mod resize;
 
@@ -94,10 +96,7 @@ const CORNER: f32 = 28.0;
 const DRAG_THRESHOLD: f32 = 6.0;
 /// ページ切替 (矢印・ページの点) の帯の高さ。複数ページの時だけアイテム領域の下に置く
 const PAGER_H: f32 = 24.0;
-/// 位置とスクロールのアニメーションの時定数 (秒)。約 4 倍の時間でほぼ収束する
-const MOVE_TAU: f32 = 0.045;
 const FALLBACK_ICON_ID: u64 = 0;
-const FOOTER_HINT: &str = "ドラッグ＆ドロップで追加できます";
 
 const DIR_LEFT: u8 = 1;
 const DIR_TOP: u8 = 2;
@@ -1046,282 +1045,6 @@ impl App {
                 e.bitmap = None;
             }
         }
-        self.invalidate();
-    }
-
-    // ───────────── 描画 ─────────────
-
-    /// 位置とスクロールを目標へ近づける。まだ動いていれば true。
-    fn step_animation(&mut self) -> bool {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.05);
-        self.last_frame = now;
-        let mut moving = false;
-        if self.animate_moves {
-            let k = 1.0 - (-dt / MOVE_TAU).exp();
-            for e in &mut self.entries {
-                let (dx, dy) = (e.target.0 - e.pos.0, e.target.1 - e.pos.1);
-                if dx.abs() > 0.2 || dy.abs() > 0.2 {
-                    e.pos.0 += dx * k;
-                    e.pos.1 += dy * k;
-                    moving = true;
-                } else {
-                    e.pos = e.target;
-                }
-            }
-            if !moving && self.pointer.drag.is_none() {
-                self.animate_moves = false;
-            }
-        }
-        let sliding = self.pager.step(dt);
-        moving || sliding || self.pointer.drag.is_some()
-    }
-
-    pub fn paint(&mut self) {
-        if self.gfx.ensure_target(self.hwnd).is_err() {
-            return;
-        }
-        let animating = self.step_animation();
-        self.refresh_bitmaps();
-
-        let look = self.look();
-        let full = Rect::new(0.0, 0.0, self.width, self.height);
-        let hifi = self.hifi();
-        self.gfx.begin(self.backdrop.clear_color());
-        if hifi {
-            // Hi-Fi: 背景の設定によらずアルミの地と上下の帯
-            crate::hifi::backdrop(&self.gfx, full);
-            crate::hifi::chrome(
-                &self.gfx,
-                self.width,
-                self.height,
-                TOP_BAR + self.info.height,
-                self.height - FOOTER,
-            );
-        } else {
-            self.backdrop.draw(&self.gfx, self.hwnd, &look, full);
-        }
-        let gfx = &self.gfx;
-        let skin = crate::skin::palette();
-        let overlay_text = skin.overlay_text;
-        crate::ui::chrome_lines(gfx, self.width, TOP_BAR, self.height - FOOTER);
-
-        // 上部: サイズと列数、設定、ピン留め
-        let status =
-            layout::status_text(self.width as f64, self.height as f64, self.column_count());
-        let sw = gfx.measure_small(&status) + 16.0;
-        if hifi {
-            crate::hifi::status_text(gfx, Rect::new(8.0, 8.0, sw, 24.0), &status);
-        } else {
-            crate::ui::pill(gfx, Rect::new(8.0, 8.0, sw, 24.0), false);
-            gfx.text(
-                &status,
-                Rect::new(8.0, 8.0, sw, 24.0),
-                overlay_text,
-                TextStyle::Small,
-            );
-        }
-        // Hi-Fi の丸ボタンの記号は暗い色
-        let glyph_color = if hifi {
-            crate::hifi::GLYPH
-        } else {
-            overlay_text
-        };
-        for (rect, hit, glyph) in [
-            (self.gear_rect(), Hit::Gear, "\u{E713}"),
-            (self.pin_rect(), Hit::Pin, ""),
-        ] {
-            if hifi {
-                crate::hifi::round_button(gfx, rect, self.pointer.hover == hit);
-            } else {
-                crate::ui::pill(gfx, rect, self.pointer.hover == hit);
-            }
-            if hit == Hit::Pin {
-                // 未固定は傾いたピン、固定は直立したピン (色だけに頼らず向きで状態を示す)
-                let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-                if !self.pinned {
-                    gfx.rotate(45.0, cx, cy);
-                }
-                gfx.text(
-                    if self.pinned { "\u{E840}" } else { "\u{E718}" },
-                    rect,
-                    glyph_color,
-                    TextStyle::Glyph,
-                );
-                gfx.reset_transform();
-            } else {
-                gfx.text(glyph, rect, glyph_color, TextStyle::Glyph);
-            }
-        }
-
-        // 情報エリア
-        if self.info.height > 0.0 {
-            // SAFETY: 出力専用の呼び出し
-            let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            if hifi {
-                crate::hifi::dashboard(
-                    gfx,
-                    self.info_rect(),
-                    &self.info.hifi_dash,
-                    &self.info.stats,
-                    &now,
-                );
-            } else {
-                crate::dashboard::draw(
-                    gfx,
-                    self.info_rect(),
-                    &self.info.dash,
-                    &self.info.stats,
-                    &now,
-                );
-            }
-        }
-
-        // アイテム
-        let area = self.item_area();
-        gfx.push_clip(area);
-        let dragging = self.pointer.drag.as_ref().map(|d| d.id);
-        for e in &self.entries {
-            let r = Rect::new(
-                e.pos.0 - self.pager.view_x,
-                area.y + e.pos.1,
-                e.width,
-                self.cell.button_h,
-            );
-            if r.x + r.w < area.x || r.x > area.x + area.w {
-                continue;
-            }
-            let faded = dragging == Some(e.id);
-            let hovered = self.pointer.hover == Hit::Item(e.id) && !faded;
-            self.draw_button(e, r, hovered, if faded { 0.35 } else { 1.0 });
-        }
-        gfx.pop_clip();
-        if self.pager.pages > 1 {
-            self.draw_pager();
-        }
-
-        // 下部: 一時的なお知らせ、出力先の切り替え、または (切り替えを使わない時は従来どおり) 案内
-        let selector = self.audio_parts();
-        let message = match (&self.footer, &selector) {
-            (Some(m), _) => Some(m.as_str()),
-            (None, None) => Some(FOOTER_HINT),
-            (None, Some(_)) => None,
-        };
-        if let Some(text) = message {
-            let fw = (gfx.measure_small(text) + 16.0).min(self.width - 16.0);
-            let fr = Rect::new((self.width - fw) / 2.0, self.height - 8.0 - 24.0, fw, 24.0);
-            crate::ui::pill(gfx, fr, false);
-            gfx.text(text, fr.inset(6.0, 0.0), overlay_text, TextStyle::Small);
-        } else if let Some((label, buttons)) = &selector {
-            let ids = &self.settings.audio.devices;
-            let parts: Vec<crate::dashboard::OutputButton> = buttons
-                .iter()
-                .map(|(hit, r)| {
-                    let (name, current, available) = match *hit {
-                        Hit::Audio(i) => (
-                            self.output.names[i].as_str(),
-                            self.output.current.as_deref() == Some(ids[i].id.as_str()),
-                            self.output.available[i],
-                        ),
-                        _ => ("出力デバイスを設定...", false, true),
-                    };
-                    crate::dashboard::OutputButton {
-                        rect: *r,
-                        name,
-                        current,
-                        available,
-                        hovered: self.pointer.hover == *hit,
-                    }
-                })
-                .collect();
-            crate::dashboard::output_selector(gfx, *label, &parts);
-        }
-        // 出力先の切り替えを使う時は、案内はアイテムが無い時だけアイテム領域の中央に出す
-        if selector.is_some() && self.entries.is_empty() {
-            let area = self.item_area();
-            let fw = (gfx.measure_small(FOOTER_HINT) + 16.0).min(self.width - 16.0);
-            let fr = Rect::new(
-                (self.width - fw) / 2.0,
-                area.y + (area.h - 24.0) / 2.0,
-                fw,
-                24.0,
-            );
-            crate::ui::pill(gfx, fr, false);
-            gfx.text(
-                FOOTER_HINT,
-                fr.inset(6.0, 0.0),
-                overlay_text,
-                TextStyle::Small,
-            );
-        }
-
-        // ドラッグ中のボタン (掴んだ位置関係を保ってカーソルへ追従)
-        if let Some(d) = &self.pointer.drag
-            && let Some(e) = self.entry(d.id)
-        {
-            let r = Rect::new(
-                d.pointer.0 - d.grab.0,
-                d.pointer.1 - d.grab.1,
-                e.width,
-                self.cell.button_h,
-            );
-            self.draw_button(e, r, true, 0.92);
-        }
-        crate::ui::scanlines(&self.gfx, full);
-        self.gfx.end();
-
-        if animating {
-            self.invalidate();
-        }
-    }
-
-    fn draw_button(&self, e: &Entry, r: Rect, hovered: bool, opacity: f32) {
-        // アイコンが取れなかったアイテムは LaunchPanel のアイコンで代用する
-        let icon = e
-            .bitmap
-            .as_ref()
-            .map(|(_, b)| b)
-            .or(if e.icon_failed || e.icon.is_none() {
-                self.fallback_bitmap.as_ref().map(|(_, b)| b)
-            } else {
-                None
-            });
-        let draw = match self.shape() {
-            ButtonShape::Wide => crate::ui::item_button,
-            ButtonShape::Square => crate::ui::item_tile,
-        };
-        draw(
-            &self.gfx,
-            r,
-            &e.item.name,
-            icon,
-            &self.settings.item_button,
-            e.item.color,
-            hovered,
-            opacity,
-        );
-    }
-
-    /// レンダーターゲットの世代が変わったビットマップを作り直す。
-    fn refresh_bitmaps(&mut self) {
-        for e in &mut self.entries {
-            self.gfx.refresh_bitmap(&mut e.bitmap, e.icon.as_ref());
-        }
-        self.gfx
-            .refresh_bitmap(&mut self.fallback_bitmap, self.fallback.as_ref());
-    }
-
-    /// 現在の背景の描き方 (設定画面の試し表示中は編集中の値)。
-    fn look(&self) -> crate::appearance::Look {
-        self.preview_look
-            .clone()
-            .unwrap_or_else(|| crate::appearance::Look::of(&self.settings))
-    }
-
-    /// アクリルの有無を背景の設定に合わせ、描き直す。
-    fn apply_look(&mut self) {
-        let look = self.look();
-        self.backdrop.update_mode(self.hwnd, &look);
         self.invalidate();
     }
 
