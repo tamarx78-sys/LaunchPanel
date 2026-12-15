@@ -225,6 +225,44 @@ pub fn open_frame(wic: &IWICImagingFactory, path: &str) -> Option<IWICBitmapFram
     }
 }
 
+/// 画像を乗算済み BGRA (Direct2D がそのまま扱える形式) に変換する。
+pub fn to_pbgra<P>(wic: &IWICImagingFactory, source: P) -> Option<IWICFormatConverter>
+where
+    P: windows::core::Param<IWICBitmapSource>,
+{
+    // SAFETY: WIC による形式変換
+    unsafe {
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .ok()?;
+        Some(converter)
+    }
+}
+
+/// 変換した画像の画素を取り出す。
+pub fn read_pixels(source: &IWICFormatConverter) -> Option<Pixels> {
+    let (mut w, mut h) = (0u32, 0u32);
+    // SAFETY: 寸法に合わせた大きさのバッファへの書き出し
+    unsafe {
+        source.GetSize(&mut w, &mut h).ok()?;
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        source.CopyPixels(std::ptr::null(), w * 4, &mut data).ok()?;
+        Some(Pixels {
+            width: w as i32,
+            height: h as i32,
+            data,
+        })
+    }
+}
+
 /// 画像ファイルの寸法 (ピクセル)。読めなければ None。
 pub fn image_size(path: &str) -> Option<(u32, u32)> {
     let frame = open_frame(&wic()?, path)?;
@@ -238,32 +276,13 @@ pub fn image_size(path: &str) -> Option<(u32, u32)> {
 pub fn decode_scaled(path: &str, w: u32, h: u32) -> Option<Pixels> {
     let wic = wic()?;
     let frame = open_frame(&wic, path)?;
-    // SAFETY: WIC による拡大縮小・形式変換
+    // SAFETY: WIC による拡大縮小
     unsafe {
         let scaler = wic.CreateBitmapScaler().ok()?;
         scaler
             .Initialize(&frame, w, h, WICBitmapInterpolationModeFant)
             .ok()?;
-        let converter = wic.CreateFormatConverter().ok()?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
-            .ok()?;
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        converter
-            .CopyPixels(std::ptr::null(), w * 4, &mut data)
-            .ok()?;
-        Some(Pixels {
-            width: w as i32,
-            height: h as i32,
-            data,
-        })
+        read_pixels(&to_pbgra(&wic, &scaler)?)
     }
 }
 
