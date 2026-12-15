@@ -212,7 +212,7 @@ impl SettingsDialog {
     /// 開いている色の選択パネルの部品の位置。開いていなければ None。
     pub(super) fn picker_rects(&self) -> Option<Vec<(T, Rect)>> {
         let p = self.picker.as_ref()?;
-        Some(p.rects(self.width, self.height))
+        Some(p.rects(self.surface.width, self.surface.height))
     }
 
     /// 編集中の設定での `target` の色。
@@ -252,7 +252,8 @@ impl SettingsDialog {
     }
 
     pub(super) fn draw_picker(&self) {
-        let (Some(rects), Some(p), Some(gfx)) = (self.picker_rects(), &self.picker, &self.gfx)
+        let (Some(rects), Some(p), Some(gfx)) =
+            (self.picker_rects(), &self.picker, &self.surface.gfx)
         else {
             return;
         };

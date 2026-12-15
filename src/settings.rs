@@ -12,8 +12,7 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ValidateRect};
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
@@ -24,7 +23,7 @@ use windows::core::{PCWSTR, w};
 use crate::appearance::Look;
 use crate::color::{self, Hsv};
 use crate::config::{BUTTON_COLORS, Backdrop, ButtonShape, ItemButtonSettings, Rgb, Settings};
-use crate::dialog::{self, Dialog};
+use crate::dialog::{self, Dialog, Surface};
 
 mod picker;
 use crate::platform::icon::Pixels;
@@ -323,14 +322,13 @@ struct SettingsDialog {
     hwnd: HWND,
     owner: HWND,
     draft: Settings,
-    gfx: Option<Gfx>,
+    /// 描画先と大きさ
+    surface: Surface,
     icon: Option<Pixels>,
     icon_bitmap: CachedBitmap,
     thumbnail: Option<(u64, String, Option<ID2D1Bitmap>)>,
     background_message: Option<(String, bool)>,
     hotkey_message: Option<String>,
-    width: f32,
-    height: f32,
     scroll: f32,
     /// 表示中のタブ
     tab: Tab,
@@ -338,7 +336,6 @@ struct SettingsDialog {
     pressed: Option<T>,
     drag: Option<Drag>,
     picker: Option<Picker>,
-    tracking_leave: bool,
     finished: bool,
     /// 開いた時に存在したドライブ (情報エリアに表示するドライブの選択肢)
     drives: Vec<(char, crate::monitor::DriveKind)>,
@@ -351,13 +348,6 @@ struct SettingsDialog {
 
 impl SettingsDialog {
     fn new(hwnd: HWND, owner: HWND, current: Settings, icon: Option<Pixels>) -> Self {
-        let gfx = Gfx::new().ok();
-        let s = window::scale(hwnd);
-        let mut rc = windows::Win32::Foundation::RECT::default();
-        // SAFETY: 自分のウィンドウのクライアント領域の取得
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
-        }
         let name_edits = [0, 1].map(|i| {
             let edit = crate::textbox::create(
                 hwnd,
@@ -373,21 +363,18 @@ impl SettingsDialog {
             hwnd,
             owner,
             draft: current,
-            gfx,
+            surface: Surface::new(hwnd),
             icon,
             icon_bitmap: None,
             thumbnail: None,
             background_message: None,
             hotkey_message: None,
-            width: (rc.right - rc.left) as f32 / s,
-            height: (rc.bottom - rc.top) as f32 / s,
             scroll: 0.0,
             tab: LAST_TAB.with(|t| t.get()),
             hover: None,
             pressed: None,
             drag: None,
             picker: None,
-            tracking_leave: false,
             finished: false,
             drives: crate::monitor::available_drives(),
             outputs: crate::platform::audio::outputs(),
@@ -398,20 +385,13 @@ impl SettingsDialog {
         dialog
     }
 
-    fn invalidate(&self) {
-        // SAFETY: 再描画要求
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
     // ───────────── レイアウト ─────────────
 
     fn layout(&self) -> Layout {
-        let Some(gfx) = &self.gfx else {
+        let Some(gfx) = &self.surface.gfx else {
             return Layout::default();
         };
-        let mut b = Builder::new(gfx, self.width);
+        let mut b = Builder::new(gfx, self.surface.width);
         match self.tab {
             Tab::Appearance => self.layout_appearance(&mut b),
             Tab::Backdrop => self.layout_backdrop(&mut b),
@@ -625,15 +605,20 @@ impl SettingsDialog {
     }
 
     fn footer_controls(&self) -> [(T, Rect); 2] {
-        let y = self.height - FOOTER + (FOOTER - 32.0) / 2.0;
+        let y = self.surface.height - FOOTER + (FOOTER - 32.0) / 2.0;
         [
             (
                 T::Ok,
-                Rect::new(self.width - MARGIN - 108.0 * 2.0 + 8.0, y, 100.0, 32.0),
+                Rect::new(
+                    self.surface.width - MARGIN - 108.0 * 2.0 + 8.0,
+                    y,
+                    100.0,
+                    32.0,
+                ),
             ),
             (
                 T::Cancel,
-                Rect::new(self.width - MARGIN - 100.0, y, 100.0, 32.0),
+                Rect::new(self.surface.width - MARGIN - 100.0, y, 100.0, 32.0),
             ),
         ]
     }
@@ -643,14 +628,14 @@ impl SettingsDialog {
         Rect::new(
             0.0,
             TAB_BAR_H,
-            self.width,
-            (self.height - FOOTER - TAB_BAR_H).max(0.0),
+            self.surface.width,
+            (self.surface.height - FOOTER - TAB_BAR_H).max(0.0),
         )
     }
 
     /// タブの位置 (帯の中で均等に並べる)。
     fn tab_rects(&self) -> Vec<(T, Rect)> {
-        let cw = (self.width - MARGIN * 2.0).max(100.0);
+        let cw = (self.surface.width - MARGIN * 2.0).max(100.0);
         let gap = 4.0;
         let n = Tab::ALL.len();
         let w = (cw - gap * (n - 1) as f32) / n as f32;
@@ -914,6 +899,7 @@ impl SettingsDialog {
     /// 入力欄の字体を、描画と同じ字体・いまの DPI で作り直す。
     fn update_edit_font(&mut self) {
         let family = self
+            .surface
             .gfx
             .as_ref()
             .map_or("Segoe UI".to_owned(), |g| g.font_family().to_owned());
@@ -971,7 +957,7 @@ impl SettingsDialog {
             }
             None => Some((format!("画像として読み込めません: {name}"), true)),
         };
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn browse_background(&mut self) {
@@ -993,7 +979,7 @@ impl SettingsDialog {
             // 結果が見えるよう背景のタブへ
             self.select_tab(Tab::Backdrop);
             self.set_background(path);
-            self.invalidate();
+            self.surface.invalidate();
         }
     }
 
@@ -1118,7 +1104,7 @@ impl SettingsDialog {
         let Some(t) = self.hit(x, y) else {
             if self.picker.is_some() {
                 self.picker = None; // パネルの外を押したら閉じる
-                self.invalidate();
+                self.surface.invalidate();
             }
             return;
         };
@@ -1145,7 +1131,7 @@ impl SettingsDialog {
             }
             _ => self.pressed = Some(t),
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
@@ -1166,16 +1152,14 @@ impl SettingsDialog {
                 }
                 _ => self.drag_to(t, x, y),
             }
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
-        if !self.tracking_leave {
-            self.tracking_leave = window::track_leave(self.hwnd);
-        }
+        self.surface.track_leave();
         let hit = self.hit(x, y);
         if hit != self.hover {
             self.hover = hit;
-            self.invalidate();
+            self.surface.invalidate();
         }
     }
 
@@ -1188,12 +1172,12 @@ impl SettingsDialog {
             let _ = ReleaseCapture();
         }
         if dragged {
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
         let Some(t) = pressed else { return };
         if self.hit(x, y) != Some(t) {
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
         let anchor = self.control_rect(t);
@@ -1260,7 +1244,7 @@ impl SettingsDialog {
             T::Cancel => return self.finish(false),
             _ => {}
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn on_wheel(&mut self, delta: i16, x: f32, y: f32) {
@@ -1280,7 +1264,7 @@ impl SettingsDialog {
             }
             _ => {}
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn finish(&mut self, ok: bool) {
@@ -1310,15 +1294,19 @@ impl SettingsDialog {
 
     // ───────────── 描画 ─────────────
 
-    fn paint(&mut self) {
-        let Some(gfx) = &mut self.gfx else { return };
+    fn draw(&mut self) {
+        let Some(gfx) = &mut self.surface.gfx else {
+            return;
+        };
         if gfx.ensure_target(self.hwnd).is_err() {
             return;
         }
         self.refresh_bitmaps();
         let layout = self.layout();
         self.scroll = self.scroll.clamp(0.0, self.max_scroll(&layout));
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         gfx.begin(ui::pal().bg);
 
         gfx.push_clip(self.content_view());
@@ -1333,7 +1321,7 @@ impl SettingsDialog {
             let bar_h = (view.h * view.h / layout.height).max(30.0);
             let bar_y = (view.h - bar_h) * (self.scroll / self.max_scroll(&layout).max(1.0));
             gfx.fill_round(
-                Rect::new(self.width - 6.0, bar_y + 2.0, 3.0, bar_h - 4.0),
+                Rect::new(self.surface.width - 6.0, bar_y + 2.0, 3.0, bar_h - 4.0),
                 1.5,
                 ui::pal().border,
             );
@@ -1341,9 +1329,12 @@ impl SettingsDialog {
         gfx.pop_clip();
 
         // 上部のタブ (スクロールしない)
-        gfx.fill_rect(Rect::new(0.0, 0.0, self.width, TAB_BAR_H), ui::pal().bg);
         gfx.fill_rect(
-            Rect::new(0.0, TAB_BAR_H - 1.0, self.width, 1.0),
+            Rect::new(0.0, 0.0, self.surface.width, TAB_BAR_H),
+            ui::pal().bg,
+        );
+        gfx.fill_rect(
+            Rect::new(0.0, TAB_BAR_H - 1.0, self.surface.width, 1.0),
             ui::pal().border,
         );
         for (t, r) in self.tab_rects() {
@@ -1353,7 +1344,12 @@ impl SettingsDialog {
 
         // 下部の OK / キャンセル (スクロールしない)
         gfx.fill_rect(
-            Rect::new(0.0, self.height - FOOTER, self.width, FOOTER),
+            Rect::new(
+                0.0,
+                self.surface.height - FOOTER,
+                self.surface.width,
+                FOOTER,
+            ),
             ui::pal().panel,
         );
         for (t, r) in self.footer_controls() {
@@ -1368,7 +1364,7 @@ impl SettingsDialog {
 
         self.draw_picker();
         self.place_name_edits(&layout);
-        if let Some(gfx) = &mut self.gfx {
+        if let Some(gfx) = &mut self.surface.gfx {
             gfx.end();
         }
     }
@@ -1382,7 +1378,9 @@ impl SettingsDialog {
     }
 
     fn draw_control(&self, t: T, r: Rect) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let st = self.state(t);
         let d = &self.draft;
         let rgb = |c: Rgb| Color::rgba(c.0, c.1, c.2, 255);
@@ -1449,7 +1447,9 @@ impl SettingsDialog {
     }
 
     fn draw_drop_zone(&self, r: Rect, st: State) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let path = &self.draft.background_image;
         let bitmap = self
             .thumbnail
@@ -1505,7 +1505,9 @@ impl SettingsDialog {
 
     /// 編集中の外観でアイテムボタンを描く (背景画像があれば下に敷く)。
     fn draw_preview(&self, r: Rect) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let path = &self.draft.background_image;
         gfx.push_clip(r);
         gfx.fill_round(r, ui::rad(8.0), ui::pal().solid);
@@ -1557,7 +1559,7 @@ impl SettingsDialog {
 
     /// レンダーターゲットの世代や内容が変わったビットマップを作り直す。
     fn refresh_bitmaps(&mut self) {
-        let Some(gfx) = &self.gfx else { return };
+        let Some(gfx) = &self.surface.gfx else { return };
         let generation = gfx.generation;
         gfx.refresh_bitmap(&mut self.icon_bitmap, self.icon.as_ref());
         let path = &self.draft.background_image;
@@ -1580,36 +1582,26 @@ impl SettingsDialog {
 }
 
 impl Dialog for SettingsDialog {
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn paint(&mut self) {
+        self.draw();
+    }
+
+    fn on_dpi_changed(&mut self) {
+        self.update_edit_font();
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.hover = None;
+    }
+
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_PAINT => {
-                self.paint();
-                // SAFETY: 描画済みとして領域を確定する
-                unsafe {
-                    let _ = ValidateRect(Some(hwnd), None);
-                }
-            }
-            WM_ERASEBKGND => return Some(LRESULT(1)),
             // 入力欄を画面の配色にする
             WM_CTLCOLOREDIT => return Some(self.edit_style.on_ctl_color(wparam)),
-            WM_SIZE => {
-                let (w, h) = window::client_size(lparam);
-                if let Some(g) = &self.gfx {
-                    g.resize(w, h);
-                }
-                let s = window::scale(hwnd);
-                self.width = w as f32 / s;
-                self.height = h as f32 / s;
-                self.invalidate();
-            }
-            WM_DPICHANGED => {
-                if let Some(g) = &self.gfx {
-                    g.set_dpi((wparam.0 & 0xFFFF) as u32);
-                }
-                self.update_edit_font();
-                // SAFETY: WM_DPICHANGED の lParam
-                unsafe { window::apply_suggested_rect(hwnd, lparam) };
-            }
             WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
                 let (x, y) = window::cursor(hwnd);
                 let target = self
@@ -1630,11 +1622,6 @@ impl Dialog for SettingsDialog {
                 let (x, y) = window::point(hwnd, lparam);
                 self.on_move(x, y);
             }
-            WM_MOUSELEAVE => {
-                self.tracking_leave = false;
-                self.hover = None;
-                self.invalidate();
-            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = window::point(hwnd, lparam);
                 self.on_down(x, y);
@@ -1646,7 +1633,7 @@ impl Dialog for SettingsDialog {
             WM_CAPTURECHANGED => {
                 self.drag = None;
                 self.pressed = None;
-                self.invalidate();
+                self.surface.invalidate();
             }
             WM_MOUSEWHEEL => {
                 let (x, y) = window::cursor(hwnd);
@@ -1656,7 +1643,7 @@ impl Dialog for SettingsDialog {
             WM_KEYDOWN => match wparam.0 as u16 {
                 k if k == VK_ESCAPE.0 => {
                     if self.picker.take().is_some() {
-                        self.invalidate();
+                        self.surface.invalidate();
                     } else {
                         self.finish(false);
                     }
@@ -1665,7 +1652,7 @@ impl Dialog for SettingsDialog {
                 // Ctrl + Tab で次のタブ、Ctrl + Shift + Tab で前のタブ
                 k if k == VK_TAB.0 && key_down(VK_CONTROL.0) => {
                     self.select_tab(self.tab.next(key_down(VK_SHIFT.0)));
-                    self.invalidate();
+                    self.surface.invalidate();
                 }
                 _ => return None,
             },
