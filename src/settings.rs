@@ -12,24 +12,27 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ValidateRect};
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::appearance::Look;
 use crate::color::{self, Hsv};
 use crate::config::{BUTTON_COLORS, Backdrop, ButtonShape, ItemButtonSettings, Rgb, Settings};
-use crate::dialog::{self, Dialog};
+use crate::dialog::{self, Dialog, FOOTER, Surface};
+
+mod picker;
 use crate::platform::icon::Pixels;
+use crate::platform::menu::Popup;
 use crate::platform::shadow;
 use crate::platform::window;
 use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
 use crate::ui::{self, State};
+use picker::{ColorTarget, Picker};
 
 /// 設定画面が閉じた (wParam: OK なら 1)。結果は [`take_result`] で受け取る。
 pub const WM_APP_SETTINGS: u32 = WM_APP + 14;
@@ -40,9 +43,6 @@ const MAX_IMAGE: u32 = 2000;
 const MARGIN: f32 = 24.0;
 const ROW: f32 = 44.0;
 const CTRL_H: f32 = 30.0;
-const FOOTER: f32 = 60.0;
-const PICKER_W: f32 = 268.0;
-const SV_H: f32 = 150.0;
 /// 出力先の表示名の入力欄の子ウィンドウ ID (A・B の順)
 const NAME_EDIT_ID: usize = 200;
 /// 出力先の選択メニューの「選択しない」のコマンド ID (デバイスは 1 から)
@@ -51,15 +51,45 @@ const NO_DEVICE_COMMAND: usize = 1000;
 /// 「ボタンの形」の選択肢の並び (`T::Shape` の番号)
 const SHAPES: [ButtonShape; 2] = [ButtonShape::Wide, ButtonShape::Square];
 
-/// タブの見出し (`T::Tab` の番号の順)
-const TABS: [&str; 6] = [
-    "外観",
-    "背景",
-    "ボタン",
-    "情報エリア",
-    "オーディオ",
-    "呼び出し",
-];
+/// 上部のタブ (左からこの順に並ぶ)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Appearance,
+    Backdrop,
+    Buttons,
+    Dashboard,
+    Audio,
+    Invoke,
+}
+
+impl Tab {
+    const ALL: [Tab; 6] = [
+        Tab::Appearance,
+        Tab::Backdrop,
+        Tab::Buttons,
+        Tab::Dashboard,
+        Tab::Audio,
+        Tab::Invoke,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Appearance => "外観",
+            Tab::Backdrop => "背景",
+            Tab::Buttons => "ボタン",
+            Tab::Dashboard => "情報エリア",
+            Tab::Audio => "オーディオ",
+            Tab::Invoke => "呼び出し",
+        }
+    }
+
+    /// 隣のタブ (端では反対の端へ回る)
+    fn next(self, back: bool) -> Tab {
+        let n = Self::ALL.len();
+        let i = self as usize;
+        Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
 /// 上部のタブの帯の高さ (スクロールしない)
 const TAB_BAR_H: f32 = 48.0;
 
@@ -67,7 +97,7 @@ thread_local! {
     static RESULT: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static PREVIEW: RefCell<Option<Look>> = const { RefCell::new(None) };
     /// 最後に開いていたタブ (アプリの実行中だけ覚える)
-    static LAST_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_TAB: std::cell::Cell<Tab> = const { std::cell::Cell::new(Tab::Appearance) };
 }
 
 /// キーがいま押されているか。
@@ -119,8 +149,8 @@ pub fn open(owner: HWND, current: &Settings, icon: Option<&Pixels>) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum T {
-    /// 上部のタブ ([`TABS`] の番号)
-    Tab(usize),
+    /// 上部のタブ
+    Tab(Tab),
     Skin,
     ColumnWidth,
     Shadow,
@@ -171,22 +201,6 @@ impl T {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ColorTarget {
-    /// ボタンの背景色 (色番号)
-    Button(usize),
-    Text,
-}
-
-struct Picker {
-    target: ColorTarget,
-    hsv: Hsv,
-    /// 色見本の位置 (クライアント座標)。パネルはこの近くに開く
-    anchor: Rect,
-    sv: Option<(u64, f32, ID2D1Bitmap)>,
-    hue: Option<(u64, ID2D1Bitmap)>,
-}
-
 struct Drag {
     target: T,
     start_x: f32,
@@ -201,26 +215,127 @@ struct Layout {
     height: f32,
 }
 
+/// 上から順に行を積んでレイアウトを作る。`y` は次に置く行の上端 (コンテンツ座標)。
+struct Builder<'a> {
+    gfx: &'a Gfx,
+    l: Layout,
+    y: f32,
+    /// 中身の幅と右端
+    cw: f32,
+    right: f32,
+}
+
+impl<'a> Builder<'a> {
+    fn new(gfx: &'a Gfx, width: f32) -> Self {
+        let cw = (width - MARGIN * 2.0).max(100.0);
+        Self {
+            gfx,
+            l: Layout::default(),
+            y: 16.0,
+            cw,
+            right: MARGIN + cw,
+        }
+    }
+
+    fn finish(mut self) -> Layout {
+        self.l.height = self.y + 8.0;
+        self.l
+    }
+
+    fn text(&mut self, text: impl Into<String>, r: Rect, color: Color, style: TextStyle) {
+        self.l.texts.push((text.into(), r, color, style));
+    }
+
+    fn control(&mut self, t: T, r: Rect) {
+        self.l.controls.push((t, r));
+    }
+
+    fn heading(&mut self, text: &str) {
+        let r = Rect::new(MARGIN, self.y, self.cw, 30.0);
+        self.text(text, r, ui::pal().text, TextStyle::Heading);
+        self.y += 38.0;
+    }
+
+    fn caption(&mut self, text: &str, color: Color) {
+        let (_, h) = self.gfx.measure(text, TextStyle::Caption, self.cw);
+        let r = Rect::new(MARGIN, self.y, self.cw, h + 2.0);
+        self.text(text, r, color, TextStyle::Caption);
+        self.y += h + 12.0;
+    }
+
+    /// 行の左の項目名 (行は進めない。操作部品は呼び出し側で置く)
+    fn label(&mut self, text: &str) {
+        let r = Rect::new(MARGIN, self.y, self.cw, ROW);
+        self.text(text, r, ui::pal().text, TextStyle::Label);
+    }
+
+    /// 左に項目名、右端に操作部品を置く1行。部品の位置を返す
+    fn row(&mut self, label: &str, t: T, w: f32, h: f32) -> Rect {
+        let label_r = Rect::new(MARGIN, self.y, self.cw - w - 12.0, ROW);
+        self.text(label, label_r, ui::pal().text, TextStyle::Label);
+        let r = Rect::new(self.right - w, self.y + (ROW - h) / 2.0, w, h);
+        self.control(t, r);
+        self.y += ROW;
+        r
+    }
+
+    /// スライダーと右側の値表示
+    fn slider_row(&mut self, label: &str, t: T, value: i32) {
+        let r = self.row(label, t, 250.0, 24.0);
+        self.l.controls.last_mut().unwrap().1 = Rect::new(r.x, r.y, r.w - 56.0, r.h);
+        self.text(
+            format!("{value}%"),
+            Rect::new(r.x + r.w - 48.0, r.y, 48.0, r.h),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+    }
+
+    /// 色見本と左側の RGB 値
+    fn color_row(&mut self, label: &str, t: T, c: Rgb) {
+        let r = self.row(label, t, 48.0, 28.0);
+        self.text(
+            format!("R {}  G {}  B {}", c.0, c.1, c.2),
+            Rect::new(r.x - 150.0, r.y, 140.0, r.h),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+    }
+
+    /// 左に項目名、右詰めに選択肢のボタン (`widths` の幅で `make(番号)` の部品) を並べる1行
+    fn choices(&mut self, label: &str, make: fn(usize) -> T, widths: &[f32]) {
+        self.label(label);
+        let mut x = self.right;
+        for (i, &w) in widths.iter().enumerate().rev() {
+            x -= w;
+            self.control(
+                make(i),
+                Rect::new(x, self.y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
+            );
+            x -= 6.0;
+        }
+        self.y += ROW;
+    }
+}
+
 struct SettingsDialog {
     hwnd: HWND,
     owner: HWND,
     draft: Settings,
-    gfx: Option<Gfx>,
+    /// 描画先と大きさ
+    surface: Surface,
     icon: Option<Pixels>,
     icon_bitmap: CachedBitmap,
     thumbnail: Option<(u64, String, Option<ID2D1Bitmap>)>,
     background_message: Option<(String, bool)>,
     hotkey_message: Option<String>,
-    width: f32,
-    height: f32,
     scroll: f32,
-    /// 表示中のタブ ([`TABS`] の番号)
-    tab: usize,
+    /// 表示中のタブ
+    tab: Tab,
     hover: Option<T>,
     pressed: Option<T>,
     drag: Option<Drag>,
     picker: Option<Picker>,
-    tracking_leave: bool,
     finished: bool,
     /// 開いた時に存在したドライブ (情報エリアに表示するドライブの選択肢)
     drives: Vec<(char, crate::monitor::DriveKind)>,
@@ -228,488 +343,282 @@ struct SettingsDialog {
     outputs: Vec<crate::platform::audio::Output>,
     /// 出力先 A・B の表示名の入力欄 (Windows 標準の EDIT) と、その字体・背景
     name_edits: [HWND; 2],
-    edit_font: windows::Win32::Graphics::Gdi::HFONT,
-    edit_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    edit_style: crate::textbox::EditStyle,
 }
 
 impl SettingsDialog {
     fn new(hwnd: HWND, owner: HWND, current: Settings, icon: Option<Pixels>) -> Self {
-        let gfx = Gfx::new().ok();
-        let s = window::scale(hwnd);
-        let mut rc = windows::Win32::Foundation::RECT::default();
-        // SAFETY: 自分のウィンドウのクライアント領域の取得
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
-        }
         let name_edits = [0, 1].map(|i| {
-            crate::textbox::create(
+            let edit = crate::textbox::create(
                 hwnd,
                 NAME_EDIT_ID + i,
                 &current.audio.devices[i].name,
                 "空欄ならデバイス名",
-            )
+            );
+            // Enter (OK) と Esc (キャンセル) を入力欄からも受け付ける
+            crate::textbox::forward_enter_esc(edit, hwnd);
+            edit
         });
         let mut dialog = Self {
             hwnd,
             owner,
             draft: current,
-            gfx,
+            surface: Surface::new(hwnd),
             icon,
             icon_bitmap: None,
             thumbnail: None,
             background_message: None,
             hotkey_message: None,
-            width: (rc.right - rc.left) as f32 / s,
-            height: (rc.bottom - rc.top) as f32 / s,
             scroll: 0.0,
-            tab: LAST_TAB.with(|t| t.get()).min(TABS.len() - 1),
+            tab: LAST_TAB.with(|t| t.get()),
             hover: None,
             pressed: None,
             drag: None,
             picker: None,
-            tracking_leave: false,
             finished: false,
             drives: crate::monitor::available_drives(),
             outputs: crate::platform::audio::outputs(),
             name_edits,
-            edit_font: Default::default(),
-            // SAFETY: 入力欄の背景のブラシ (閉じる時に解放する)
-            edit_brush: unsafe {
-                windows::Win32::Graphics::Gdi::CreateSolidBrush(crate::textbox::colorref(
-                    ui::pal().control,
-                ))
-            },
+            edit_style: crate::textbox::EditStyle::new(),
         };
         dialog.update_edit_font();
         dialog
     }
 
-    fn invalidate(&self) {
-        // SAFETY: 再描画要求
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
     // ───────────── レイアウト ─────────────
 
     fn layout(&self) -> Layout {
-        let mut l = Layout::default();
-        let Some(gfx) = &self.gfx else { return l };
-        let cw = (self.width - MARGIN * 2.0).max(100.0);
-        let right = MARGIN + cw;
-        let mut y = 16.0;
-
-        let heading = |l: &mut Layout, y: &mut f32, text: &str| {
-            l.texts.push((
-                text.into(),
-                Rect::new(MARGIN, *y, cw, 30.0),
-                ui::pal().text,
-                TextStyle::Heading,
-            ));
-            *y += 38.0;
+        let Some(gfx) = &self.surface.gfx else {
+            return Layout::default();
         };
-        let caption = |l: &mut Layout, y: &mut f32, text: &str, color: Color| {
-            let (_, h) = gfx.measure(text, TextStyle::Caption, cw);
-            l.texts.push((
-                text.into(),
-                Rect::new(MARGIN, *y, cw, h + 2.0),
-                color,
-                TextStyle::Caption,
-            ));
-            *y += h + 12.0;
-        };
-        // 左に項目名、右端に操作部品を置く1行
-        let row = |l: &mut Layout, y: &mut f32, label: &str, t: T, w: f32, h: f32| -> Rect {
-            l.texts.push((
-                label.into(),
-                Rect::new(MARGIN, *y, cw - w - 12.0, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let r = Rect::new(right - w, *y + (ROW - h) / 2.0, w, h);
-            l.controls.push((t, r));
-            *y += ROW;
-            r
-        };
-        // スライダーと右側の値表示
-        let slider_row = |l: &mut Layout, y: &mut f32, label: &str, t: T, value: i32| {
-            let r = row(l, y, label, t, 250.0, 24.0);
-            let slider = Rect::new(r.x, r.y, r.w - 56.0, r.h);
-            l.controls.last_mut().unwrap().1 = slider;
-            l.texts.push((
-                format!("{value}%"),
-                Rect::new(r.x + r.w - 48.0, r.y, 48.0, r.h),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-        };
-        let color_row = |l: &mut Layout, y: &mut f32, label: &str, t: T, c: Rgb| {
-            let r = row(l, y, label, t, 48.0, 28.0);
-            let text = format!("R {}  G {}  B {}", c.0, c.1, c.2);
-            l.texts.push((
-                text,
-                Rect::new(r.x - 150.0, r.y, 140.0, r.h),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-        };
-
-        if self.tab == 0 {
-            // 0. スキン
-            heading(&mut l, &mut y, "スキン");
-            row(&mut l, &mut y, "見た目", T::Skin, 220.0, CTRL_H);
-            caption(
-                &mut l,
-                &mut y,
-                "メインウィンドウ・設定画面・編集画面の配色と字体をまとめて切り替えます。選ぶとすぐに反映され、キャンセルで元に戻ります。",
-                ui::pal().muted,
-            );
-            y += 12.0;
-
-            // 1. ウィンドウ
-            heading(&mut l, &mut y, "ウィンドウ");
-            l.texts.push((
-                "ボタンの形".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [76.0, 76.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::Shape(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            row(&mut l, &mut y, "1列の幅", T::ColumnWidth, 160.0, CTRL_H);
-            l.texts.push((
-                "呼び出し時のページ".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [86.0, 100.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::ShowPage(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            row(
-                &mut l,
-                &mut y,
-                "ウィンドウに影を表示",
-                T::Shadow,
-                46.0,
-                24.0,
-            );
-            slider_row(
-                &mut l,
-                &mut y,
-                "影の濃さ",
-                T::ShadowOpacity,
-                self.draft.window.shadow_opacity,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                &format!(
-                    "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {}～{}px。正方形ではボタンの高さも列幅に揃います)。アイテムが収まらない時はページに分かれ、ホイール・背景の左右ドラッグ・下部の矢印で切り替えます。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
-                    self.draft.window.button_shape.column_width_range().0,
-                    self.draft.window.button_shape.column_width_range().1,
-                ),
-                ui::pal().muted,
-            );
-            y += 12.0;
+        let mut b = Builder::new(gfx, self.surface.width);
+        match self.tab {
+            Tab::Appearance => self.layout_appearance(&mut b),
+            Tab::Backdrop => self.layout_backdrop(&mut b),
+            Tab::Buttons => self.layout_buttons(&mut b),
+            Tab::Dashboard => self.layout_dashboard(&mut b),
+            Tab::Audio => self.layout_audio(&mut b),
+            Tab::Invoke => self.layout_invoke(&mut b),
         }
+        b.finish()
+    }
 
-        if self.tab == 3 {
-            // 情報エリア
-            row(
-                &mut l,
-                &mut y,
-                "上部に時計・CPU・GPU・ドライブを表示",
-                T::Dashboard,
-                46.0,
-                24.0,
-            );
-            l.texts.push((
-                "表示するドライブ".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            // ドライブ文字のボタンを右詰めで並べ、入りきらなければ次の行へ
-            let (bw, gap) = (44.0, 6.0);
-            let per_line = (((cw - 150.0 + gap) / (bw + gap)) as usize).max(1);
-            for (i, _) in self.drives.iter().enumerate() {
-                let (line, pos) = (i / per_line, i % per_line);
-                let n = (self.drives.len() - line * per_line).min(per_line);
-                let x = right - (n - pos) as f32 * (bw + gap) + gap;
-                l.controls.push((
-                    T::Drive(i),
-                    Rect::new(
-                        x,
-                        y + line as f32 * (CTRL_H + 6.0) + (ROW - CTRL_H) / 2.0,
-                        bw,
-                        CTRL_H,
-                    ),
-                ));
-            }
-            let lines = self.drives.len().div_ceil(per_line).max(1);
-            y += ROW + (lines - 1) as f32 * (CTRL_H + 6.0);
-            caption(
-                &mut l,
-                &mut y,
-                "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
-                ui::pal().muted,
-            );
-            y += 12.0;
-        }
+    /// 外観: スキンとウィンドウ
+    fn layout_appearance(&self, b: &mut Builder) {
+        b.heading("スキン");
+        b.row("見た目", T::Skin, 220.0, CTRL_H);
+        b.caption(
+            "メインウィンドウ・設定画面・編集画面の配色と字体をまとめて切り替えます。選ぶとすぐに反映され、キャンセルで元に戻ります。",
+            ui::pal().muted,
+        );
+        b.y += 12.0;
 
-        if self.tab == 4 {
-            // オーディオ出力の切り替え
-            row(
-                &mut l,
-                &mut y,
-                "下部に出力先の切り替えを表示",
-                T::Audio,
-                46.0,
-                24.0,
-            );
-            for (i, ab) in ["A", "B"].iter().enumerate() {
-                row(
-                    &mut l,
-                    &mut y,
-                    &format!("出力デバイス {ab}"),
-                    T::AudioDevice(i),
-                    240.0,
-                    CTRL_H,
-                );
-                row(
-                    &mut l,
-                    &mut y,
-                    &format!("{ab} の表示名"),
-                    T::AudioName(i),
-                    240.0,
-                    CTRL_H,
-                );
-            }
-            caption(
-                &mut l,
-                &mut y,
-                "下部のボタンで Windows の既定の出力先 (通常・マルチメディア・通信) を切り替えます。スピーカー・ヘッドホン・USB DAC・HDMI など任意の 2 つを選べ、デバイスは名前ではなく固有の ID で覚えます。表示灯が点いている側がいまの出力先で、Windows 側で変えた場合も反映します。",
-                ui::pal().muted,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                "既定の出力先の変更には Windows の非公開の仕組みを使っています (多くの切り替えツールと同じ)。Windows の更新で切り替えられなくなった場合も、表示は実際の出力先に合わせます。",
+        b.heading("ウィンドウ");
+        b.choices("ボタンの形", T::Shape, &[76.0, 76.0]);
+        b.row("1列の幅", T::ColumnWidth, 160.0, CTRL_H);
+        b.choices("呼び出し時のページ", T::ShowPage, &[86.0, 100.0]);
+        b.row("ウィンドウに影を表示", T::Shadow, 46.0, 24.0);
+        b.slider_row(
+            "影の濃さ",
+            T::ShadowOpacity,
+            self.draft.window.shadow_opacity,
+        );
+        let (min, max) = self.draft.window.button_shape.column_width_range();
+        b.caption(
+            &format!(
+                "1列の幅は左右にドラッグして変えます (Shift で 1px 単位)。横長と正方形で別々に覚えます (いまの範囲 {min}～{max}px。正方形ではボタンの高さも列幅に揃います)。アイテムが収まらない時はページに分かれ、ホイール・背景の左右ドラッグ・下部の矢印で切り替えます。影の設定は操作中から本体に反映され、キャンセルで元に戻ります。",
+            ),
+            ui::pal().muted,
+        );
+        b.y += 12.0;
+    }
+
+    /// 背景: 画像と、画像がない時の背景
+    fn layout_backdrop(&self, b: &mut Builder) {
+        if self.skin().palette.style == crate::skin::Style::HiFi {
+            b.caption(
+                "Hi-Fi (アルミ) スキンでは、背景はアルミの地になります。ここでの設定は、ほかのスキンとシンプルモード (Ctrl + デスクトップのダブルクリック) で使います。",
                 ui::pal().warning,
             );
-            y += 12.0;
         }
-
-        if self.tab == 1 {
-            // 2. 背景
-            if self.skin().palette.style == crate::skin::Style::HiFi {
-                caption(
-                    &mut l,
-                    &mut y,
-                    "Hi-Fi (アルミ) スキンでは、背景はアルミの地になります。ここでの設定は、ほかのスキンとシンプルモード (Ctrl + デスクトップのダブルクリック) で使います。",
-                    ui::pal().warning,
-                );
-            }
-            l.controls
-                .push((T::DropZone, Rect::new(MARGIN, y, cw, 120.0)));
-            y += 130.0;
-            l.controls
-                .push((T::Browse, Rect::new(MARGIN, y, 100.0, CTRL_H)));
-            l.controls
-                .push((T::Clear, Rect::new(MARGIN + 108.0, y, 100.0, CTRL_H)));
-            y += CTRL_H + 10.0;
-            match &self.background_message {
-                Some((m, true)) => caption(&mut l, &mut y, m, ui::pal().error),
-                Some((m, false)) => caption(&mut l, &mut y, m, ui::pal().warning),
-                None => caption(
-                    &mut l,
-                    &mut y,
-                    &format!(
-                        "画像ファイルをドロップするか、参照から選びます。幅・高さとも {MAX_IMAGE}px 未満の画像を指定できます。"
-                    ),
-                    ui::pal().muted,
+        b.control(T::DropZone, Rect::new(MARGIN, b.y, b.cw, 120.0));
+        b.y += 130.0;
+        b.control(T::Browse, Rect::new(MARGIN, b.y, 100.0, CTRL_H));
+        b.control(T::Clear, Rect::new(MARGIN + 108.0, b.y, 100.0, CTRL_H));
+        b.y += CTRL_H + 10.0;
+        match &self.background_message {
+            Some((m, true)) => b.caption(m, ui::pal().error),
+            Some((m, false)) => b.caption(m, ui::pal().warning),
+            None => b.caption(
+                &format!(
+                    "画像ファイルをドロップするか、参照から選びます。幅・高さとも {MAX_IMAGE}px 未満の画像を指定できます。"
                 ),
-            }
-            // 画像がない時の背景 (なし / 壁紙ぼかし / アクリル)
-            l.texts.push((
-                "画像がない時の背景".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            let mut x = right;
-            for (i, w) in [86.0, 100.0, 60.0].into_iter().enumerate().rev() {
-                x -= w;
-                l.controls.push((
-                    T::BackdropKind(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x -= 6.0;
-            }
-            y += ROW;
-            slider_row(&mut l, &mut y, "ぼかしの強さ", T::Blur, self.draft.blur);
-            slider_row(&mut l, &mut y, "暗さ", T::Tint, self.draft.tint);
-            caption(
-                &mut l,
-                &mut y,
-                "ぼかしの強さは壁紙ぼかしと背景画像に効きます。アクリルは裏のウィンドウも透けて見えますが、ぼかしの強さは Windows が決めます (Windows 11 のみ。使えない環境では壁紙ぼかしになります)。",
                 ui::pal().muted,
-            );
-            if self.draft.backdrop == Backdrop::Acrylic && !transparency_enabled() {
-                caption(
-                    &mut l,
-                    &mut y,
-                    "Windows の「透明効果」がオフのため、アクリルは単色で表示されます (設定 > 個人用設定 > 色 > 透明効果)。",
-                    ui::pal().warning,
-                );
-            }
-            y += 12.0;
+            ),
         }
+        // なし / 壁紙ぼかし / アクリル
+        b.choices("画像がない時の背景", T::BackdropKind, &[86.0, 100.0, 60.0]);
+        b.slider_row("ぼかしの強さ", T::Blur, self.draft.blur);
+        b.slider_row("暗さ", T::Tint, self.draft.tint);
+        b.caption(
+            "ぼかしの強さは壁紙ぼかしと背景画像に効きます。アクリルは裏のウィンドウも透けて見えますが、ぼかしの強さは Windows が決めます (Windows 11 のみ。使えない環境では壁紙ぼかしになります)。",
+            ui::pal().muted,
+        );
+        if self.draft.backdrop == Backdrop::Acrylic && !transparency_enabled() {
+            b.caption(
+                "Windows の「透明効果」がオフのため、アクリルは単色で表示されます (設定 > 個人用設定 > 色 > 透明効果)。",
+                ui::pal().warning,
+            );
+        }
+        b.y += 12.0;
+    }
 
-        if self.tab == 2 {
-            // 3. ボタン
-            let b = &self.draft.item_button;
-            if !self.skin().palette.uses_button_colors() {
-                let text = if self.skin().palette.style == crate::skin::Style::HiFi {
-                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにアクリルのキーを使います。グループの色はキーの中を薄く染めて示し、太字の設定はそのまま効きます。"
-                } else {
-                    "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。"
-                };
-                caption(&mut l, &mut y, text, ui::pal().warning);
-            }
-            color_row(
-                &mut l,
-                &mut y,
-                "背景色 (標準)",
-                T::ButtonColor(0),
-                b.background_color,
-            );
-            // グループの色 1～5 は色見本だけを右詰めで並べる
-            l.texts.push((
-                "グループの色 (1～5)".into(),
-                Rect::new(MARGIN, y, cw, ROW),
-                ui::pal().text,
-                TextStyle::Label,
-            ));
-            for i in 1..BUTTON_COLORS {
-                let x = right - (BUTTON_COLORS - i) as f32 * 42.0 + 6.0;
-                l.controls
-                    .push((T::ButtonColor(i), Rect::new(x, y + 8.0, 36.0, 28.0)));
-            }
-            y += ROW;
-            caption(
-                &mut l,
-                &mut y,
-                "ボタンの右クリックメニューの「ボタンの色」か編集画面で、ボタンごとに色を割り当てられます。",
-                ui::pal().muted,
-            );
-            slider_row(
-                &mut l,
-                &mut y,
-                "透過率 (0% = 不透明)",
-                T::Transparency,
-                b.transparency,
-            );
-            color_row(&mut l, &mut y, "テキスト色", T::TextColor, b.text_color);
-            row(&mut l, &mut y, "太字", T::Bold, 46.0, 24.0);
-            y += 6.0;
-            l.texts.push((
-                "プレビュー (ポインターを重ねると強調表示)".into(),
-                Rect::new(MARGIN, y, cw, 20.0),
-                ui::pal().muted,
-                TextStyle::Caption,
-            ));
-            y += 24.0;
-            // 正方形はボタンが高いので、プレビューの枠も高くする
-            let preview_h = match self.draft.window.button_shape {
-                ButtonShape::Wide => 76.0,
-                ButtonShape::Square => 116.0,
+    /// ボタン: 色・透過率・字体とプレビュー
+    fn layout_buttons(&self, b: &mut Builder) {
+        let s = &self.draft.item_button;
+        if !self.skin().palette.uses_button_colors() {
+            let text = if self.skin().palette.style == crate::skin::Style::HiFi {
+                "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにアクリルのキーを使います。グループの色はキーの中を薄く染めて示し、太字の設定はそのまま効きます。"
+            } else {
+                "このスキンでは、背景色 (標準)・透過率・テキスト色の代わりにスキンの配色を使います。グループの色はボタン左端の帯で示し、太字の設定はそのまま効きます。"
             };
-            l.controls
-                .push((T::Preview, Rect::new(MARGIN, y, cw, preview_h)));
-            y += preview_h + 10.0;
-            l.controls
-                .push((T::Reset, Rect::new(MARGIN, y, 150.0, CTRL_H)));
-            y += CTRL_H + 22.0;
+            b.caption(text, ui::pal().warning);
         }
-
-        if self.tab == 5 {
-            // 4. 呼び出し (ホットキーとデスクトップのダブルクリック)
-            let mut x = MARGIN;
-            for (i, w) in [62.0, 62.0, 66.0, 62.0].into_iter().enumerate() {
-                l.controls.push((
-                    T::Modifier(i),
-                    Rect::new(x, y + (ROW - CTRL_H) / 2.0, w, CTRL_H),
-                ));
-                x += w + 6.0;
-            }
-            l.texts.push((
-                "+".into(),
-                Rect::new(x, y, 20.0, ROW),
-                ui::pal().muted,
-                TextStyle::Value,
-            ));
-            l.controls.push((
-                T::Key,
-                Rect::new(x + 26.0, y + (ROW - CTRL_H) / 2.0, 72.0, CTRL_H),
-            ));
-            y += ROW + 4.0;
-            match &self.hotkey_message {
-                Some(m) => caption(&mut l, &mut y, m, ui::pal().error),
-                None => caption(
-                    &mut l,
-                    &mut y,
-                    "ホットキーの変更は次回起動時から有効になります。Win は現在のバージョンでは変更できません。",
-                    ui::pal().muted,
-                ),
-            }
-            row(
-                &mut l,
-                &mut y,
-                "デスクトップ空白のダブルクリックで表示",
-                T::Desktop,
-                46.0,
-                24.0,
-            );
-            caption(
-                &mut l,
-                &mut y,
-                "ダブルクリックした位置に表示します。Ctrl を押しながらダブルクリックすると、情報エリア・出力先の切り替えを隠し横長のボタンにしたシンプルな表示 (v2.3.0 相当) で表示します (設定は変わらず、次に呼び出す時は元の表示)。",
-                ui::pal().muted,
-            );
+        b.color_row("背景色 (標準)", T::ButtonColor(0), s.background_color);
+        // グループの色 1～5 は色見本だけを右詰めで並べる
+        b.label("グループの色 (1～5)");
+        for i in 1..BUTTON_COLORS {
+            let x = b.right - (BUTTON_COLORS - i) as f32 * 42.0 + 6.0;
+            b.control(T::ButtonColor(i), Rect::new(x, b.y + 8.0, 36.0, 28.0));
         }
+        b.y += ROW;
+        b.caption(
+            "ボタンの右クリックメニューの「ボタンの色」か編集画面で、ボタンごとに色を割り当てられます。",
+            ui::pal().muted,
+        );
+        b.slider_row("透過率 (0% = 不透明)", T::Transparency, s.transparency);
+        b.color_row("テキスト色", T::TextColor, s.text_color);
+        b.row("太字", T::Bold, 46.0, 24.0);
+        b.y += 6.0;
+        b.text(
+            "プレビュー (ポインターを重ねると強調表示)",
+            Rect::new(MARGIN, b.y, b.cw, 20.0),
+            ui::pal().muted,
+            TextStyle::Caption,
+        );
+        b.y += 24.0;
+        // 正方形はボタンが高いので、プレビューの枠も高くする
+        let preview_h = match self.draft.window.button_shape {
+            ButtonShape::Wide => 76.0,
+            ButtonShape::Square => 116.0,
+        };
+        b.control(T::Preview, Rect::new(MARGIN, b.y, b.cw, preview_h));
+        b.y += preview_h + 10.0;
+        b.control(T::Reset, Rect::new(MARGIN, b.y, 150.0, CTRL_H));
+        b.y += CTRL_H + 22.0;
+    }
 
-        l.height = y + 8.0;
-        l
+    /// 情報エリア: 表示の有無とドライブ
+    fn layout_dashboard(&self, b: &mut Builder) {
+        b.row(
+            "上部に時計・CPU・GPU・ドライブを表示",
+            T::Dashboard,
+            46.0,
+            24.0,
+        );
+        b.label("表示するドライブ");
+        // ドライブ文字のボタンを右詰めで並べ、入りきらなければ次の行へ
+        let (bw, gap) = (44.0, 6.0);
+        let per_line = (((b.cw - 150.0 + gap) / (bw + gap)) as usize).max(1);
+        for i in 0..self.drives.len() {
+            let (line, pos) = (i / per_line, i % per_line);
+            let n = (self.drives.len() - line * per_line).min(per_line);
+            let x = b.right - (n - pos) as f32 * (bw + gap) + gap;
+            let y = b.y + line as f32 * (CTRL_H + 6.0) + (ROW - CTRL_H) / 2.0;
+            b.control(T::Drive(i), Rect::new(x, y, bw, CTRL_H));
+        }
+        let lines = self.drives.len().div_ceil(per_line).max(1);
+        b.y += ROW + (lines - 1) as f32 * (CTRL_H + 6.0);
+        b.caption(
+            "時刻・日付、CPU と GPU の使用率 (約 60 秒の稼働グラフ付き)、ドライブの空き容量を上部に表示します。ドライブを選ばない時は固定ドライブをすべて表示し、ネットワークドライブは選んだ時だけ表示します。空きが 10% を切ると黄、5% を切ると赤で示します。表示部分の左右ドラッグでもページを切り替えられます。",
+            ui::pal().muted,
+        );
+        b.y += 12.0;
+    }
+
+    /// オーディオ: 出力先の切り替え
+    fn layout_audio(&self, b: &mut Builder) {
+        b.row("下部に出力先の切り替えを表示", T::Audio, 46.0, 24.0);
+        for (i, ab) in ["A", "B"].iter().enumerate() {
+            b.row(
+                &format!("出力デバイス {ab}"),
+                T::AudioDevice(i),
+                240.0,
+                CTRL_H,
+            );
+            b.row(&format!("{ab} の表示名"), T::AudioName(i), 240.0, CTRL_H);
+        }
+        b.caption(
+            "下部のボタンで Windows の既定の出力先 (通常・マルチメディア・通信) を切り替えます。スピーカー・ヘッドホン・USB DAC・HDMI など任意の 2 つを選べ、デバイスは名前ではなく固有の ID で覚えます。表示灯が点いている側がいまの出力先で、Windows 側で変えた場合も反映します。",
+            ui::pal().muted,
+        );
+        b.caption(
+            "既定の出力先の変更には Windows の非公開の仕組みを使っています (多くの切り替えツールと同じ)。Windows の更新で切り替えられなくなった場合も、表示は実際の出力先に合わせます。",
+            ui::pal().warning,
+        );
+        b.y += 12.0;
+    }
+
+    /// 呼び出し: ホットキーとデスクトップのダブルクリック
+    fn layout_invoke(&self, b: &mut Builder) {
+        let top = b.y + (ROW - CTRL_H) / 2.0;
+        let mut x = MARGIN;
+        for (i, w) in [62.0, 62.0, 66.0, 62.0].into_iter().enumerate() {
+            b.control(T::Modifier(i), Rect::new(x, top, w, CTRL_H));
+            x += w + 6.0;
+        }
+        b.text(
+            "+",
+            Rect::new(x, b.y, 20.0, ROW),
+            ui::pal().muted,
+            TextStyle::Value,
+        );
+        b.control(T::Key, Rect::new(x + 26.0, top, 72.0, CTRL_H));
+        b.y += ROW + 4.0;
+        match &self.hotkey_message {
+            Some(m) => b.caption(m, ui::pal().error),
+            None => b.caption(
+                "ホットキーの変更は次回起動時から有効になります。Win は現在のバージョンでは変更できません。",
+                ui::pal().muted,
+            ),
+        }
+        b.row(
+            "デスクトップ空白のダブルクリックで表示",
+            T::Desktop,
+            46.0,
+            24.0,
+        );
+        b.caption(
+            "ダブルクリックした位置に表示します。Ctrl を押しながらダブルクリックすると、情報エリア・出力先の切り替えを隠し横長のボタンにしたシンプルな表示 (v2.3.0 相当) で表示します (設定は変わらず、次に呼び出す時は元の表示)。",
+            ui::pal().muted,
+        );
     }
 
     fn footer_controls(&self) -> [(T, Rect); 2] {
-        let y = self.height - FOOTER + (FOOTER - 32.0) / 2.0;
+        let y = self.surface.footer_button_y(32.0);
         [
             (
                 T::Ok,
-                Rect::new(self.width - MARGIN - 108.0 * 2.0 + 8.0, y, 100.0, 32.0),
+                Rect::new(
+                    self.surface.width - MARGIN - 108.0 * 2.0 + 8.0,
+                    y,
+                    100.0,
+                    32.0,
+                ),
             ),
             (
                 T::Cancel,
-                Rect::new(self.width - MARGIN - 100.0, y, 100.0, 32.0),
+                Rect::new(self.surface.width - MARGIN - 100.0, y, 100.0, 32.0),
             ),
         ]
     }
@@ -719,20 +628,23 @@ impl SettingsDialog {
         Rect::new(
             0.0,
             TAB_BAR_H,
-            self.width,
-            (self.height - FOOTER - TAB_BAR_H).max(0.0),
+            self.surface.width,
+            (self.surface.height - FOOTER - TAB_BAR_H).max(0.0),
         )
     }
 
     /// タブの位置 (帯の中で均等に並べる)。
     fn tab_rects(&self) -> Vec<(T, Rect)> {
-        let cw = (self.width - MARGIN * 2.0).max(100.0);
+        let cw = (self.surface.width - MARGIN * 2.0).max(100.0);
         let gap = 4.0;
-        let w = (cw - gap * (TABS.len() - 1) as f32) / TABS.len() as f32;
-        (0..TABS.len())
-            .map(|i| {
+        let n = Tab::ALL.len();
+        let w = (cw - gap * (n - 1) as f32) / n as f32;
+        Tab::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, tab)| {
                 (
-                    T::Tab(i),
+                    T::Tab(tab),
                     Rect::new(MARGIN + i as f32 * (w + gap), 10.0, w, CTRL_H),
                 )
             })
@@ -740,7 +652,7 @@ impl SettingsDialog {
     }
 
     /// タブを切り替える (中身は先頭から表示する)。
-    fn select_tab(&mut self, tab: usize) {
+    fn select_tab(&mut self, tab: Tab) {
         if tab != self.tab {
             self.tab = tab;
             self.scroll = 0.0;
@@ -756,45 +668,6 @@ impl SettingsDialog {
     /// コンテンツ座標の矩形を、タブの帯とスクロールを反映したクライアント座標へ。
     fn view(&self, r: Rect) -> Rect {
         Rect::new(r.x, r.y + TAB_BAR_H - self.scroll, r.w, r.h)
-    }
-
-    fn picker_rects(&self) -> Option<Vec<(T, Rect)>> {
-        let p = self.picker.as_ref()?;
-        let h = 12.0 + SV_H + 10.0 + 16.0 + 12.0 + 24.0 * 2.0 + 8.0 + 12.0 + 32.0 + 12.0;
-        let mut x = (p.anchor.x + p.anchor.w - PICKER_W).max(8.0);
-        x = x.min(self.width - PICKER_W - 8.0).max(8.0);
-        let below = p.anchor.y + p.anchor.h + 6.0;
-        let y = if below + h <= self.height - 8.0 {
-            below
-        } else {
-            (p.anchor.y - 6.0 - h).max(8.0)
-        };
-        let inner = PICKER_W - 24.0;
-        let mut v = vec![(T::PickPanel, Rect::new(x, y, PICKER_W, h))];
-        v.push((T::PickSv, Rect::new(x + 12.0, y + 12.0, inner, SV_H)));
-        v.push((
-            T::PickHue,
-            Rect::new(x + 12.0, y + 22.0 + SV_H, inner, 16.0),
-        ));
-        let cell = (inner - 5.0 * 8.0) / 6.0;
-        let py = y + 22.0 + SV_H + 16.0 + 12.0;
-        for i in 0..color::PRESETS.len() {
-            let (c, r) = (i % 6, i / 6);
-            v.push((
-                T::Preset(i),
-                Rect::new(
-                    x + 12.0 + c as f32 * (cell + 8.0),
-                    py + r as f32 * 32.0,
-                    cell,
-                    24.0,
-                ),
-            ));
-        }
-        v.push((
-            T::PickClose,
-            Rect::new(x + PICKER_W - 12.0 - 90.0, y + h - 12.0 - 32.0, 90.0, 32.0),
-        ));
-        Some(v)
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<T> {
@@ -931,55 +804,34 @@ impl SettingsDialog {
         }
     }
 
-    /// 出力先 `i` のデバイスを一覧から選ぶ。表示名が空なら、デバイス名の短い形を入れる。
-    fn choose_output(&mut self, i: usize, anchor: Rect) {
+    /// メニューを `anchor` (クライアント座標の枠) の左下に出し、選ばれたコマンド ID を返す。
+    fn popup_below(&self, menu: &Popup, anchor: Rect) -> usize {
         let s = window::scale(self.hwnd);
         let mut pt = POINT {
             x: (anchor.x * s) as i32,
             y: ((anchor.y + anchor.h) * s) as i32,
         };
-        let current = self.draft.audio.devices[i].id.clone();
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
+        // SAFETY: 自分のウィンドウのクライアント座標をスクリーン座標にする
+        unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (n, o) in self.outputs.iter().enumerate() {
-                let flags = if o.id == current {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let label = crate::platform::wide::to_wide(&o.name);
-                // コマンド ID 0 は「選ばなかった」なので 1 から
-                let _ = AppendMenuW(menu, flags, n + 1, PCWSTR(label.as_ptr()));
-            }
-            if self.outputs.is_empty() {
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | MF_GRAYED,
-                    0,
-                    w!("接続中の再生デバイスがありません"),
-                );
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let none = if current.is_empty() {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(menu, none, NO_DEVICE_COMMAND, w!("選択しない"));
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
-        };
+        }
+        menu.track(self.hwnd, pt, TPM_LEFTALIGN | TPM_TOPALIGN)
+    }
+
+    /// 出力先 `i` のデバイスを一覧から選ぶ。表示名が空なら、デバイス名の短い形を入れる。
+    fn choose_output(&mut self, i: usize, anchor: Rect) {
+        let current = self.draft.audio.devices[i].id.clone();
+        let Some(menu) = Popup::new() else { return };
+        for (n, o) in self.outputs.iter().enumerate() {
+            // コマンド ID 0 は「選ばなかった」なので 1 から
+            menu.item(n + 1, &o.name, o.id == current);
+        }
+        if self.outputs.is_empty() {
+            menu.note("接続中の再生デバイスがありません");
+        }
+        menu.separator();
+        menu.item(NO_DEVICE_COMMAND, "選択しない", current.is_empty());
+        let cmd = self.popup_below(&menu, anchor);
         if cmd == NO_DEVICE_COMMAND {
             self.draft.audio.devices[i].id.clear();
         } else if let Some(o) = cmd.checked_sub(1).and_then(|n| self.outputs.get(n)) {
@@ -1026,14 +878,12 @@ impl SettingsDialog {
     /// 入力欄の字体を、描画と同じ字体・いまの DPI で作り直す。
     fn update_edit_font(&mut self) {
         let family = self
+            .surface
             .gfx
             .as_ref()
             .map_or("Segoe UI".to_owned(), |g| g.font_family().to_owned());
-        let font = crate::textbox::font(window::scale(self.hwnd), &family);
-        for e in self.name_edits {
-            crate::textbox::set_font(e, font);
-        }
-        crate::textbox::delete_font(std::mem::replace(&mut self.edit_font, font));
+        self.edit_style
+            .update_font(&self.name_edits, window::scale(self.hwnd), &family);
     }
 
     /// 情報エリアに表示するドライブか。選んでいない (自動) 時は固定ドライブ。
@@ -1086,7 +936,7 @@ impl SettingsDialog {
             }
             None => Some((format!("画像として読み込めません: {name}"), true)),
         };
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn browse_background(&mut self) {
@@ -1106,9 +956,9 @@ impl SettingsDialog {
         // 設定画面へのドロップは背景画像の指定だけに使う (本体のアイテム登録とは別ウィンドウ)
         if let Some(path) = window::dropped_files(hdrop).first() {
             // 結果が見えるよう背景のタブへ
-            self.select_tab(1);
+            self.select_tab(Tab::Backdrop);
             self.set_background(path);
-            self.invalidate();
+            self.surface.invalidate();
         }
     }
 
@@ -1129,39 +979,19 @@ impl SettingsDialog {
     }
 
     fn choose_key(&mut self, anchor: Rect) {
-        let s = window::scale(self.hwnd);
-        let mut pt = POINT {
-            x: (anchor.x * s) as i32,
-            y: ((anchor.y + anchor.h) * s) as i32,
-        };
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (i, c) in ('A'..='Z').enumerate() {
-                // 9 文字ごとに列を分けて、縦に長くなりすぎないようにする
-                let mut flags = MF_STRING;
-                if i > 0 && i % 9 == 0 {
-                    flags |= MF_MENUBARBREAK;
-                }
-                if c == self.draft.hotkey.key {
-                    flags |= MF_CHECKED;
-                }
-                let label = crate::platform::wide::to_wide(&c.to_string());
-                let _ = AppendMenuW(menu, flags, c as usize, PCWSTR(label.as_ptr()));
+        let Some(menu) = Popup::new() else { return };
+        for (i, c) in ('A'..='Z').enumerate() {
+            let mut flags = MENU_ITEM_FLAGS(0);
+            // 9 文字ごとに列を分けて、縦に長くなりすぎないようにする
+            if i > 0 && i % 9 == 0 {
+                flags |= MF_MENUBARBREAK;
             }
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as u32
-        };
+            if c == self.draft.hotkey.key {
+                flags |= MF_CHECKED;
+            }
+            menu.item_flags(c as usize, &c.to_string(), flags);
+        }
+        let cmd = self.popup_below(&menu, anchor) as u32;
         if let Some(c) = char::from_u32(cmd).filter(char::is_ascii_uppercase) {
             self.draft.hotkey.key = c;
         }
@@ -1174,96 +1004,19 @@ impl SettingsDialog {
 
     /// スキンを一覧から選ぶ。選んだらすぐに全画面へ試し表示する。
     fn choose_skin(&mut self, anchor: Rect) {
-        let s = window::scale(self.hwnd);
-        let mut pt = POINT {
-            x: (anchor.x * s) as i32,
-            y: ((anchor.y + anchor.h) * s) as i32,
-        };
         let current = self.skin().id;
-        // SAFETY: メニューは関数内で生成・破棄する
-        let cmd = unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (i, skin) in crate::skin::SKINS.iter().enumerate() {
-                let mut flags = MF_STRING;
-                if skin.id == current {
-                    flags |= MF_CHECKED;
-                }
-                let label = crate::platform::wide::to_wide(skin.name);
-                // コマンド ID 0 は「選ばなかった」なので 1 から
-                let _ = AppendMenuW(menu, flags, i + 1, PCWSTR(label.as_ptr()));
-            }
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            cmd.0 as usize
-        };
+        let Some(menu) = Popup::new() else { return };
+        for (i, skin) in crate::skin::SKINS.iter().enumerate() {
+            // コマンド ID 0 は「選ばなかった」なので 1 から
+            menu.item(i + 1, skin.name, skin.id == current);
+        }
+        let cmd = self.popup_below(&menu, anchor);
         if let Some(skin) = cmd.checked_sub(1).and_then(|i| crate::skin::SKINS.get(i)) {
             self.draft.skin = skin.id.to_owned();
             crate::skin::set(skin.id);
             // 本体も描き直させる (スキンは UI スレッド全体で共通)
             self.preview_look();
         }
-    }
-
-    fn target_color(&self, target: ColorTarget) -> Rgb {
-        match target {
-            ColorTarget::Button(i) => self.draft.item_button.color(i),
-            ColorTarget::Text => self.draft.item_button.text_color,
-        }
-    }
-
-    fn open_picker(&mut self, target: ColorTarget, anchor: Rect) {
-        self.picker = Some(Picker {
-            target,
-            hsv: color::to_hsv(self.target_color(target)),
-            anchor,
-            sv: None,
-            hue: None,
-        });
-    }
-
-    fn set_picked(&mut self, c: Rgb, hsv: Option<Hsv>) {
-        let Some(p) = &mut self.picker else { return };
-        p.hsv = hsv.unwrap_or_else(|| {
-            // 色見本で選んだ無彩色は色相を保つ
-            let mut h = color::to_hsv(c);
-            if h.s == 0.0 {
-                h.h = p.hsv.h;
-            }
-            h
-        });
-        match p.target {
-            ColorTarget::Button(i) => self.draft.item_button.set_color(i, c),
-            ColorTarget::Text => self.draft.item_button.text_color = c,
-        }
-    }
-
-    fn drag_picker(&mut self, t: T, x: f32, y: f32) {
-        let Some(rects) = self.picker_rects() else {
-            return;
-        };
-        let Some(r) = rects.iter().find(|(c, _)| *c == t).map(|(_, r)| *r) else {
-            return;
-        };
-        let Some(p) = &self.picker else { return };
-        let mut hsv = p.hsv;
-        match t {
-            T::PickSv => {
-                hsv.s = ((x - r.x) / r.w).clamp(0.0, 1.0);
-                hsv.v = 1.0 - ((y - r.y) / r.h).clamp(0.0, 1.0);
-            }
-            T::PickHue => hsv.h = ((x - r.x) / r.w).clamp(0.0, 0.9999) * 360.0,
-            _ => return,
-        }
-        self.set_picked(color::to_rgb(hsv), Some(hsv));
     }
 
     // ───────────── 入力 ─────────────
@@ -1286,7 +1039,7 @@ impl SettingsDialog {
         let Some(t) = self.hit(x, y) else {
             if self.picker.is_some() {
                 self.picker = None; // パネルの外を押したら閉じる
-                self.invalidate();
+                self.surface.invalidate();
             }
             return;
         };
@@ -1313,7 +1066,7 @@ impl SettingsDialog {
             }
             _ => self.pressed = Some(t),
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn on_move(&mut self, x: f32, y: f32) {
@@ -1334,16 +1087,14 @@ impl SettingsDialog {
                 }
                 _ => self.drag_to(t, x, y),
             }
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
-        if !self.tracking_leave {
-            self.tracking_leave = window::track_leave(self.hwnd);
-        }
+        self.surface.track_leave();
         let hit = self.hit(x, y);
         if hit != self.hover {
             self.hover = hit;
-            self.invalidate();
+            self.surface.invalidate();
         }
     }
 
@@ -1356,12 +1107,12 @@ impl SettingsDialog {
             let _ = ReleaseCapture();
         }
         if dragged {
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
         let Some(t) = pressed else { return };
         if self.hit(x, y) != Some(t) {
-            self.invalidate();
+            self.surface.invalidate();
             return;
         }
         let anchor = self.control_rect(t);
@@ -1428,7 +1179,7 @@ impl SettingsDialog {
             T::Cancel => return self.finish(false),
             _ => {}
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn on_wheel(&mut self, delta: i16, x: f32, y: f32) {
@@ -1448,7 +1199,7 @@ impl SettingsDialog {
             }
             _ => {}
         }
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn finish(&mut self, ok: bool) {
@@ -1473,26 +1224,24 @@ impl SettingsDialog {
         }
         dialog::close(self.hwnd);
         // 入力欄はダイアログと一緒に破棄されたので、字体と背景のブラシを解放する
-        crate::textbox::delete_font(std::mem::take(&mut self.edit_font));
-        // SAFETY: 自分で作ったブラシの解放
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
-                windows::Win32::Graphics::Gdi::HGDIOBJ(self.edit_brush.0),
-            );
-        }
+        self.edit_style.release();
     }
 
     // ───────────── 描画 ─────────────
 
-    fn paint(&mut self) {
-        let Some(gfx) = &mut self.gfx else { return };
+    fn draw(&mut self) {
+        let Some(gfx) = &mut self.surface.gfx else {
+            return;
+        };
         if gfx.ensure_target(self.hwnd).is_err() {
             return;
         }
         self.refresh_bitmaps();
         let layout = self.layout();
         self.scroll = self.scroll.clamp(0.0, self.max_scroll(&layout));
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         gfx.begin(ui::pal().bg);
 
         gfx.push_clip(self.content_view());
@@ -1507,7 +1256,7 @@ impl SettingsDialog {
             let bar_h = (view.h * view.h / layout.height).max(30.0);
             let bar_y = (view.h - bar_h) * (self.scroll / self.max_scroll(&layout).max(1.0));
             gfx.fill_round(
-                Rect::new(self.width - 6.0, bar_y + 2.0, 3.0, bar_h - 4.0),
+                Rect::new(self.surface.width - 6.0, bar_y + 2.0, 3.0, bar_h - 4.0),
                 1.5,
                 ui::pal().border,
             );
@@ -1515,21 +1264,21 @@ impl SettingsDialog {
         gfx.pop_clip();
 
         // 上部のタブ (スクロールしない)
-        gfx.fill_rect(Rect::new(0.0, 0.0, self.width, TAB_BAR_H), ui::pal().bg);
         gfx.fill_rect(
-            Rect::new(0.0, TAB_BAR_H - 1.0, self.width, 1.0),
+            Rect::new(0.0, 0.0, self.surface.width, TAB_BAR_H),
+            ui::pal().bg,
+        );
+        gfx.fill_rect(
+            Rect::new(0.0, TAB_BAR_H - 1.0, self.surface.width, 1.0),
             ui::pal().border,
         );
         for (t, r) in self.tab_rects() {
-            let T::Tab(i) = t else { continue };
-            ui::toggle(gfx, r, TABS[i], i == self.tab, self.state(t));
+            let T::Tab(tab) = t else { continue };
+            ui::toggle(gfx, r, tab.title(), tab == self.tab, self.state(t));
         }
 
         // 下部の OK / キャンセル (スクロールしない)
-        gfx.fill_rect(
-            Rect::new(0.0, self.height - FOOTER, self.width, FOOTER),
-            ui::pal().panel,
-        );
+        self.surface.fill_footer(gfx);
         for (t, r) in self.footer_controls() {
             ui::button(
                 gfx,
@@ -1542,7 +1291,7 @@ impl SettingsDialog {
 
         self.draw_picker();
         self.place_name_edits(&layout);
-        if let Some(gfx) = &mut self.gfx {
+        if let Some(gfx) = &mut self.surface.gfx {
             gfx.end();
         }
     }
@@ -1556,7 +1305,9 @@ impl SettingsDialog {
     }
 
     fn draw_control(&self, t: T, r: Rect) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let st = self.state(t);
         let d = &self.draft;
         let rgb = |c: Rgb| Color::rgba(c.0, c.1, c.2, 255);
@@ -1623,7 +1374,9 @@ impl SettingsDialog {
     }
 
     fn draw_drop_zone(&self, r: Rect, st: State) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let path = &self.draft.background_image;
         let bitmap = self
             .thumbnail
@@ -1679,7 +1432,9 @@ impl SettingsDialog {
 
     /// 編集中の外観でアイテムボタンを描く (背景画像があれば下に敷く)。
     fn draw_preview(&self, r: Rect) {
-        let gfx = self.gfx.as_ref().unwrap();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         let path = &self.draft.background_image;
         gfx.push_clip(r);
         gfx.fill_round(r, ui::rad(8.0), ui::pal().solid);
@@ -1715,91 +1470,23 @@ impl SettingsDialog {
         } else {
             ui::item_button
         };
-        draw(
-            gfx,
-            button,
-            &format!("プレビュー ({})", crate::app::color_label(color)),
-            self.icon_bitmap.as_ref().map(|(_, b)| b),
-            &self.draft.item_button,
+        let name = format!("プレビュー ({})", crate::config::color_label(color));
+        let face = ui::ItemFace {
+            name: &name,
+            icon: self.icon_bitmap.as_ref().map(|(_, b)| b),
+            settings: &self.draft.item_button,
             color,
             hovered,
-            1.0,
-        );
+            opacity: 1.0,
+        };
+        draw(gfx, button, &face);
         gfx.pop_clip();
         gfx.stroke_round(r, ui::rad(8.0), ui::pal().border, 1.0);
     }
 
-    fn draw_picker(&self) {
-        let (Some(rects), Some(p), Some(gfx)) = (self.picker_rects(), &self.picker, &self.gfx)
-        else {
-            return;
-        };
-        let panel = rects[0].1;
-        gfx.fill_round(
-            Rect::new(panel.x + 2.0, panel.y + 4.0, panel.w, panel.h),
-            ui::rad(10.0),
-            Color::rgba(0, 0, 0, 0x60),
-        );
-        gfx.fill_round(panel, ui::rad(10.0), ui::pal().panel);
-        gfx.stroke_round(panel, ui::rad(10.0), ui::pal().border, 1.0);
-        for (t, r) in &rects[1..] {
-            match t {
-                T::PickSv => {
-                    if let Some((_, _, b)) = &p.sv {
-                        gfx.bitmap(b, *r, 1.0);
-                    }
-                    let (cx, cy) = (r.x + p.hsv.s * r.w, r.y + (1.0 - p.hsv.v) * r.h);
-                    gfx.stroke_round(
-                        Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0),
-                        7.0,
-                        Color::rgba(0, 0, 0, 0xA0),
-                        3.0,
-                    );
-                    gfx.stroke_round(
-                        Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0),
-                        6.0,
-                        Color::rgba(255, 255, 255, 0xFF),
-                        2.0,
-                    );
-                }
-                T::PickHue => {
-                    if let Some((_, b)) = &p.hue {
-                        gfx.bitmap(b, *r, 1.0);
-                    }
-                    let cx = r.x + p.hsv.h / 360.0 * r.w;
-                    gfx.stroke_round(
-                        Rect::new(cx - 3.0, r.y - 3.0, 6.0, r.h + 6.0),
-                        3.0,
-                        Color::rgba(255, 255, 255, 0xFF),
-                        2.0,
-                    );
-                }
-                T::Preset(i) => {
-                    let c = color::PRESETS[*i];
-                    ui::swatch(gfx, *r, Color::rgba(c.0, c.1, c.2, 255), self.state(*t));
-                }
-                T::PickClose => ui::button(gfx, *r, "閉じる", false, self.state(*t)),
-                _ => {}
-            }
-        }
-        let c = self.target_color(p.target);
-        let close = rects.last().unwrap().1;
-        gfx.fill_round(
-            Rect::new(panel.x + 12.0, close.y + 4.0, 24.0, 24.0),
-            ui::rad(5.0),
-            Color::rgba(c.0, c.1, c.2, 255),
-        );
-        gfx.text(
-            &format!("R {}  G {}  B {}", c.0, c.1, c.2),
-            Rect::new(panel.x + 44.0, close.y, close.x - panel.x - 50.0, close.h),
-            ui::pal().muted,
-            TextStyle::Label,
-        );
-    }
-
     /// レンダーターゲットの世代や内容が変わったビットマップを作り直す。
     fn refresh_bitmaps(&mut self) {
-        let Some(gfx) = &self.gfx else { return };
+        let Some(gfx) = &self.surface.gfx else { return };
         let generation = gfx.generation;
         gfx.refresh_bitmap(&mut self.icon_bitmap, self.icon.as_ref());
         let path = &self.draft.background_image;
@@ -1816,77 +1503,32 @@ impl SettingsDialog {
             self.thumbnail = Some((generation, path.clone(), bitmap));
         }
         if let Some(p) = &mut self.picker {
-            let s = 2; // 高 DPI でも滑らかに見えるよう 2 倍の解像度で作る
-            if p.sv
-                .as_ref()
-                .is_none_or(|(g, h, _)| *g != generation || *h != p.hsv.h)
-            {
-                let (w, h) = ((PICKER_W as usize - 24) * s, SV_H as usize * s);
-                let pixels = Pixels {
-                    width: w as i32,
-                    height: h as i32,
-                    data: color::sv_plane(p.hsv.h, w, h),
-                };
-                p.sv = gfx.create_bitmap(&pixels).map(|b| (generation, p.hsv.h, b));
-            }
-            if p.hue.as_ref().is_none_or(|(g, _)| *g != generation) {
-                let (w, h) = ((PICKER_W as usize - 24) * s, 16 * s);
-                let pixels = Pixels {
-                    width: w as i32,
-                    height: h as i32,
-                    data: color::hue_strip(w, h),
-                };
-                p.hue = gfx.create_bitmap(&pixels).map(|b| (generation, b));
-            }
+            p.refresh_bitmaps(gfx);
         }
     }
 }
 
 impl Dialog for SettingsDialog {
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn paint(&mut self) {
+        self.draw();
+    }
+
+    fn on_dpi_changed(&mut self) {
+        self.update_edit_font();
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.hover = None;
+    }
+
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_PAINT => {
-                self.paint();
-                // SAFETY: 描画済みとして領域を確定する
-                unsafe {
-                    let _ = ValidateRect(Some(hwnd), None);
-                }
-            }
-            WM_ERASEBKGND => return Some(LRESULT(1)),
-            WM_CTLCOLOREDIT => {
-                // 入力欄を暗い配色にする
-                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-                // SAFETY: 渡された DC への色設定
-                unsafe {
-                    windows::Win32::Graphics::Gdi::SetTextColor(
-                        hdc,
-                        crate::textbox::colorref(ui::pal().text),
-                    );
-                    windows::Win32::Graphics::Gdi::SetBkColor(
-                        hdc,
-                        crate::textbox::colorref(ui::pal().control),
-                    );
-                }
-                return Some(LRESULT(self.edit_brush.0 as isize));
-            }
-            WM_SIZE => {
-                let (w, h) = window::client_size(lparam);
-                if let Some(g) = &self.gfx {
-                    g.resize(w, h);
-                }
-                let s = window::scale(hwnd);
-                self.width = w as f32 / s;
-                self.height = h as f32 / s;
-                self.invalidate();
-            }
-            WM_DPICHANGED => {
-                if let Some(g) = &self.gfx {
-                    g.set_dpi((wparam.0 & 0xFFFF) as u32);
-                }
-                self.update_edit_font();
-                // SAFETY: WM_DPICHANGED の lParam
-                unsafe { window::apply_suggested_rect(hwnd, lparam) };
-            }
+            // 入力欄を画面の配色にする
+            WM_CTLCOLOREDIT => return Some(self.edit_style.on_ctl_color(wparam)),
             WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
                 let (x, y) = window::cursor(hwnd);
                 let target = self
@@ -1907,11 +1549,6 @@ impl Dialog for SettingsDialog {
                 let (x, y) = window::point(hwnd, lparam);
                 self.on_move(x, y);
             }
-            WM_MOUSELEAVE => {
-                self.tracking_leave = false;
-                self.hover = None;
-                self.invalidate();
-            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = window::point(hwnd, lparam);
                 self.on_down(x, y);
@@ -1923,7 +1560,7 @@ impl Dialog for SettingsDialog {
             WM_CAPTURECHANGED => {
                 self.drag = None;
                 self.pressed = None;
-                self.invalidate();
+                self.surface.invalidate();
             }
             WM_MOUSEWHEEL => {
                 let (x, y) = window::cursor(hwnd);
@@ -1933,7 +1570,7 @@ impl Dialog for SettingsDialog {
             WM_KEYDOWN => match wparam.0 as u16 {
                 k if k == VK_ESCAPE.0 => {
                     if self.picker.take().is_some() {
-                        self.invalidate();
+                        self.surface.invalidate();
                     } else {
                         self.finish(false);
                     }
@@ -1941,14 +1578,8 @@ impl Dialog for SettingsDialog {
                 k if k == VK_RETURN.0 => self.finish(true),
                 // Ctrl + Tab で次のタブ、Ctrl + Shift + Tab で前のタブ
                 k if k == VK_TAB.0 && key_down(VK_CONTROL.0) => {
-                    let back = key_down(VK_SHIFT.0);
-                    let n = TABS.len();
-                    self.select_tab(if back {
-                        (self.tab + n - 1) % n
-                    } else {
-                        (self.tab + 1) % n
-                    });
-                    self.invalidate();
+                    self.select_tab(self.tab.next(key_down(VK_SHIFT.0)));
+                    self.surface.invalidate();
                 }
                 _ => return None,
             },
@@ -1956,5 +1587,25 @@ impl Dialog for SettingsDialog {
             _ => return None,
         }
         Some(LRESULT(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tab;
+
+    #[test]
+    fn tabs_are_listed_in_declaration_order() {
+        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+            assert_eq!(tab as usize, i);
+        }
+    }
+
+    #[test]
+    fn next_tab_wraps_around() {
+        assert_eq!(Tab::Appearance.next(false), Tab::Backdrop);
+        assert_eq!(Tab::Invoke.next(false), Tab::Appearance);
+        assert_eq!(Tab::Appearance.next(true), Tab::Invoke);
+        assert_eq!(Tab::Audio.next(true), Tab::Dashboard);
     }
 }

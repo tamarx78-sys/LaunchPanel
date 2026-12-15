@@ -6,36 +6,26 @@
 
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DeleteObject, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS,
-    SetBkColor, SetTextColor, ValidateRect,
-};
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
 
 use crate::config::{BUTTON_COLORS, Item, ItemButtonSettings, Rgb};
-use crate::dialog::{self, Dialog};
+use crate::dialog::{self, Dialog, FOOTER, Surface};
 use crate::droptarget::{self, DROP_DONE, DROP_ENTER, DROP_LEAVE, WM_APP_DROP};
 use crate::platform::icon::{self, Pixels};
-use crate::platform::wide::to_wide;
 use crate::platform::window;
 use crate::render::{CachedBitmap, Color, Gfx, Rect, TextStyle};
+use crate::textbox;
 use crate::ui::{self, State};
 
 /// 編集ダイアログが閉じた (wParam: 保存なら 1)。結果は [`take_result`] で受け取る。
 pub const WM_APP_EDIT: u32 = WM_APP + 15;
 
 const MARGIN: f32 = 24.0;
-const FOOTER: f32 = 60.0;
 const NAME_FRAME: Rect = Rect::new(MARGIN, 46.0, 0.0, 36.0);
-const EDIT_H: f32 = 20.0;
 const PATH_BOX_Y: f32 = 146.0;
 const PATH_BOX_H: f32 = 68.0;
 const BUTTONS_Y: f32 = 262.0;
@@ -91,56 +81,23 @@ struct EditDialog {
     color: usize,
     palette: [Rgb; BUTTON_COLORS],
     name_edit: HWND,
-    font: HFONT,
-    edit_brush: HBRUSH,
-    gfx: Option<Gfx>,
+    edit_style: textbox::EditStyle,
+    /// 描画先と大きさ
+    surface: Surface,
     icon: Option<Pixels>,
     icon_bitmap: CachedBitmap,
-    width: f32,
-    height: f32,
     hover: Option<T>,
     pressed: Option<T>,
     drag_over: bool,
-    tracking_leave: bool,
     finished: bool,
 }
 
 impl EditDialog {
     fn new(hwnd: HWND, owner: HWND, id: u64, item: Item, palette: [Rgb; BUTTON_COLORS]) -> Self {
-        let s = window::scale(hwnd);
-        let mut rc = windows::Win32::Foundation::RECT::default();
-        // SAFETY: 子ウィンドウ (名前の入力欄) の生成と設定
-        let (name_edit, edit_brush) = unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
-            let text = to_wide(&item.name);
-            let edit = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("EDIT"),
-                PCWSTR(text.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0,
-                0,
-                10,
-                10,
-                Some(hwnd),
-                Some(HMENU(EDIT_ID as *mut _)),
-                None,
-                None,
-            )
-            .unwrap_or_default();
-            let hint = to_wide("空欄ならパスから自動で付けます");
-            // EM_SETCUEBANNER: 空欄の時に薄く表示する案内
-            SendMessageW(
-                edit,
-                0x1501,
-                Some(WPARAM(1)),
-                Some(LPARAM(hint.as_ptr() as isize)),
-            );
-            // Enter (保存) と Esc (キャンセル) を入力欄からも受け付ける
-            let _ = SetWindowSubclass(edit, Some(edit_keys), 1, hwnd.0 as usize);
-            let brush = CreateSolidBrush(colorref(ui::pal().control));
-            (edit, brush)
-        };
+        let name_edit =
+            textbox::create(hwnd, EDIT_ID, &item.name, "空欄ならパスから自動で付けます");
+        // Enter (保存) と Esc (キャンセル) を入力欄からも受け付ける
+        textbox::forward_enter_esc(name_edit, hwnd);
         droptarget::register(hwnd);
         let mut dialog = Self {
             hwnd,
@@ -150,17 +107,13 @@ impl EditDialog {
             color: item.color.min(BUTTON_COLORS - 1),
             palette,
             name_edit,
-            font: HFONT::default(),
-            edit_brush,
-            gfx: Gfx::new().ok(),
+            edit_style: textbox::EditStyle::new(),
+            surface: Surface::new(hwnd),
             icon: None,
             icon_bitmap: None,
-            width: (rc.right - rc.left) as f32 / s,
-            height: (rc.bottom - rc.top) as f32 / s,
             hover: None,
             pressed: None,
             drag_over: false,
-            tracking_leave: false,
             finished: false,
         };
         dialog.update_font();
@@ -179,15 +132,8 @@ impl EditDialog {
         dialog
     }
 
-    fn invalidate(&self) {
-        // SAFETY: 再描画要求
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
     fn content_width(&self) -> f32 {
-        (self.width - MARGIN * 2.0).max(100.0)
+        (self.surface.width - MARGIN * 2.0).max(100.0)
     }
 
     fn name_frame(&self) -> Rect {
@@ -204,7 +150,7 @@ impl EditDialog {
     }
 
     fn controls(&self) -> Vec<(T, Rect)> {
-        let y = self.height - FOOTER + (FOOTER - 32.0) / 2.0;
+        let y = self.surface.footer_button_y(32.0);
         let mut v = vec![
             (T::File, Rect::new(MARGIN, BUTTONS_Y, 120.0, 30.0)),
             (T::Folder, Rect::new(MARGIN + 128.0, BUTTONS_Y, 120.0, 30.0)),
@@ -222,11 +168,16 @@ impl EditDialog {
         }
         v.push((
             T::Ok,
-            Rect::new(self.width - MARGIN - 108.0 * 2.0 + 8.0, y, 100.0, 32.0),
+            Rect::new(
+                self.surface.width - MARGIN - 108.0 * 2.0 + 8.0,
+                y,
+                100.0,
+                32.0,
+            ),
         ));
         v.push((
             T::Cancel,
-            Rect::new(self.width - MARGIN - 100.0, y, 100.0, 32.0),
+            Rect::new(self.surface.width - MARGIN - 100.0, y, 100.0, 32.0),
         ));
         v
     }
@@ -240,66 +191,31 @@ impl EditDialog {
 
     /// DPI に合わせた入力欄のフォント。
     fn update_font(&mut self) {
-        let s = window::scale(self.hwnd);
         // 描画と同じ字体 (スキンによる)
-        let family = crate::platform::wide::to_wide(
-            self.gfx.as_ref().map_or("Segoe UI", |g| g.font_family()),
-        );
-        // SAFETY: フォントの生成と差し替え (古いものは解放する)
-        unsafe {
-            let font = CreateFontW(
-                -(13.0 * s).round() as i32,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                PCWSTR(family.as_ptr()),
-            );
-            SendMessageW(
-                self.name_edit,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            if !self.font.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.font.0));
-            }
-            self.font = font;
-        }
+        let family = self
+            .surface
+            .gfx
+            .as_ref()
+            .map_or("Segoe UI", |g| g.font_family());
+        self.edit_style
+            .update_font(&[self.name_edit], window::scale(self.hwnd), family);
     }
 
     /// 入力欄を枠の内側 (縦中央) に置く。枠は Direct2D で描く。
     fn place_edit(&self) {
-        let s = window::scale(self.hwnd);
-        let f = self.name_frame();
-        let (x, y, w, h) = (f.x + 10.0, f.y + (f.h - EDIT_H) / 2.0, f.w - 20.0, EDIT_H);
-        // SAFETY: 子ウィンドウの移動
-        unsafe {
-            let _ = SetWindowPos(
-                self.name_edit,
-                None,
-                (x * s) as i32,
-                (y * s) as i32,
-                (w * s) as i32,
-                (h * s) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        textbox::place(
+            self.name_edit,
+            self.name_frame(),
+            window::scale(self.hwnd),
+            true,
+        );
     }
 
     fn load_icon(&mut self) {
         let px = (32.0 * window::scale(self.hwnd)).ceil() as i32;
         self.icon = icon::load(&self.path, px);
         self.icon_bitmap = None;
-        self.invalidate();
+        self.surface.invalidate();
     }
 
     fn set_path(&mut self, path: String) {
@@ -321,16 +237,6 @@ impl EditDialog {
         }
     }
 
-    fn name_text(&self) -> String {
-        // SAFETY: 入力欄の文字列の取得
-        unsafe {
-            let len = GetWindowTextLengthW(self.name_edit) as usize;
-            let mut buf = vec![0u16; len + 1];
-            let n = GetWindowTextW(self.name_edit, &mut buf) as usize;
-            String::from_utf16_lossy(&buf[..n])
-        }
-    }
-
     fn finish(&mut self, ok: bool) {
         if self.finished {
             return;
@@ -338,7 +244,7 @@ impl EditDialog {
         self.finished = true;
         if ok {
             // 名前が空欄なら、パスから自動で付け直す
-            let name = self.name_text().trim().to_owned();
+            let name = textbox::text(self.name_edit);
             let name = if name.is_empty() {
                 crate::items::default_name(&self.path)
             } else {
@@ -366,16 +272,31 @@ impl EditDialog {
         dialog::close(self.hwnd);
     }
 
-    fn paint(&mut self) {
-        let Some(gfx) = &mut self.gfx else { return };
+    /// 1 フレームを描く: 名前の欄、パスの欄、ボタンの色、操作部品。
+    fn draw(&mut self) {
+        let Some(gfx) = &mut self.surface.gfx else {
+            return;
+        };
         if gfx.ensure_target(self.hwnd).is_err() {
             return;
         }
         gfx.refresh_bitmap(&mut self.icon_bitmap, self.icon.as_ref());
-        let gfx = self.gfx.as_ref().unwrap();
-        let cw = self.content_width();
+        let Some(gfx) = self.surface.gfx.as_ref() else {
+            return;
+        };
         gfx.begin(ui::pal().bg);
+        self.draw_name(gfx);
+        self.draw_path(gfx);
+        self.draw_color_caption(gfx);
+        self.draw_controls(gfx);
+        if let Some(g) = &mut self.surface.gfx {
+            g.end();
+        }
+    }
 
+    /// 名前の見出し・入力欄の枠 (フォーカス中は強調)・説明。入力欄そのものは OS が描く。
+    fn draw_name(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "名前",
             Rect::new(MARGIN, 16.0, cw, 26.0),
@@ -402,7 +323,11 @@ impl EditDialog {
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
+    /// パスの見出し・アイコンとパスの欄 (ドロップを受け付ける間は強調)・説明。
+    fn draw_path(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "パスまたは URL",
             Rect::new(MARGIN, PATH_BOX_Y - 30.0, cw, 26.0),
@@ -445,7 +370,11 @@ impl EditDialog {
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
+    /// ボタンの色の見出しと、選んでいる色の名前。色見本は [`EditDialog::draw_controls`] で描く。
+    fn draw_color_caption(&self, gfx: &Gfx) {
+        let cw = self.content_width();
         gfx.text(
             "ボタンの色",
             Rect::new(MARGIN, COLOR_Y - 30.0, cw, 26.0),
@@ -455,17 +384,17 @@ impl EditDialog {
         gfx.text(
             &format!(
                 "{} (それぞれの色は設定画面で変えられます)",
-                crate::app::color_label(self.color)
+                crate::config::color_label(self.color)
             ),
             Rect::new(MARGIN, COLOR_Y + SWATCH_H + 8.0, cw, 20.0),
             ui::pal().muted,
             TextStyle::Caption,
         );
+    }
 
-        gfx.fill_rect(
-            Rect::new(0.0, self.height - FOOTER, self.width, FOOTER),
-            ui::pal().panel,
-        );
+    /// 操作部品: ファイル・フォルダーの選択、色見本 (選んでいる色は輪と印)、下部の帯の保存・キャンセル。
+    fn draw_controls(&self, gfx: &Gfx) {
+        self.surface.fill_footer(gfx);
         for (t, r) in self.controls() {
             let st = State {
                 hover: self.hover == Some(t),
@@ -493,55 +422,37 @@ impl EditDialog {
             };
             ui::button(gfx, r, label, t == T::Ok, st);
         }
-        if let Some(g) = &mut self.gfx {
-            g.end();
-        }
     }
 }
 
 impl Dialog for EditDialog {
+    fn surface(&mut self) -> &mut Surface {
+        &mut self.surface
+    }
+
+    fn paint(&mut self) {
+        self.draw();
+    }
+
+    fn on_resized(&mut self) {
+        self.place_edit();
+    }
+
+    fn on_dpi_changed(&mut self) {
+        self.update_font();
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.hover = None;
+    }
+
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
-            WM_PAINT => {
-                self.paint();
-                // SAFETY: 描画済みとして領域を確定する
-                unsafe {
-                    let _ = ValidateRect(Some(hwnd), None);
-                }
-            }
-            WM_ERASEBKGND => return Some(LRESULT(1)),
-            WM_SIZE => {
-                let (w, h) = window::client_size(lparam);
-                if let Some(g) = &self.gfx {
-                    g.resize(w, h);
-                }
-                let s = window::scale(hwnd);
-                self.width = w as f32 / s;
-                self.height = h as f32 / s;
-                self.place_edit();
-                self.invalidate();
-            }
-            WM_DPICHANGED => {
-                if let Some(g) = &self.gfx {
-                    g.set_dpi((wparam.0 & 0xFFFF) as u32);
-                }
-                self.update_font();
-                // SAFETY: WM_DPICHANGED の lParam
-                unsafe { window::apply_suggested_rect(hwnd, lparam) };
-            }
-            WM_CTLCOLOREDIT => {
-                // 入力欄を暗い配色にする
-                let hdc = HDC(wparam.0 as *mut _);
-                // SAFETY: 渡された DC への色設定
-                unsafe {
-                    SetTextColor(hdc, colorref(ui::pal().text));
-                    SetBkColor(hdc, colorref(ui::pal().control));
-                }
-                return Some(LRESULT(self.edit_brush.0 as isize));
-            }
+            // 入力欄を画面の配色にする
+            WM_CTLCOLOREDIT => return Some(self.edit_style.on_ctl_color(wparam)),
             WM_COMMAND if (wparam.0 & 0xFFFF) == EDIT_ID => {
                 // フォーカスの出入りで枠の色を変える
-                self.invalidate();
+                self.surface.invalidate();
                 return None;
             }
             WM_SETCURSOR
@@ -559,19 +470,12 @@ impl Dialog for EditDialog {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = window::point(hwnd, lparam);
-                if !self.tracking_leave {
-                    self.tracking_leave = window::track_leave(hwnd);
-                }
+                self.surface.track_leave();
                 let hit = self.hit(x, y);
                 if hit != self.hover {
                     self.hover = hit;
-                    self.invalidate();
+                    self.surface.invalidate();
                 }
-            }
-            WM_MOUSELEAVE => {
-                self.tracking_leave = false;
-                self.hover = None;
-                self.invalidate();
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = window::point(hwnd, lparam);
@@ -580,7 +484,7 @@ impl Dialog for EditDialog {
                     // SAFETY: マウスキャプチャ
                     unsafe { SetCapture(hwnd) };
                 }
-                self.invalidate();
+                self.surface.invalidate();
             }
             WM_LBUTTONUP => {
                 let (x, y) = window::point(hwnd, lparam);
@@ -590,7 +494,7 @@ impl Dialog for EditDialog {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                self.invalidate();
+                self.surface.invalidate();
                 if let Some(t) = pressed.filter(|&t| self.hit(x, y) == Some(t)) {
                     match t {
                         T::File => self.browse(false),
@@ -603,7 +507,7 @@ impl Dialog for EditDialog {
             }
             WM_CAPTURECHANGED => {
                 self.pressed = None;
-                self.invalidate();
+                self.surface.invalidate();
             }
             WM_APP_DROP => {
                 match wparam.0 {
@@ -616,7 +520,7 @@ impl Dialog for EditDialog {
                     }
                     _ => {}
                 }
-                self.invalidate();
+                self.surface.invalidate();
             }
             WM_KEYDOWN => match wparam.0 as u16 {
                 k if k == VK_ESCAPE.0 => self.finish(false),
@@ -625,45 +529,12 @@ impl Dialog for EditDialog {
             },
             WM_CLOSE => self.finish(false),
             WM_DESTROY => {
-                // SAFETY: このダイアログで作った GDI 資源の解放
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(self.font.0));
-                    let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
-                }
+                // このダイアログで作った字体と背景のブラシを解放する
+                self.edit_style.release();
                 return None;
             }
             _ => return None,
         }
         Some(LRESULT(0))
-    }
-}
-
-fn colorref(c: Color) -> COLORREF {
-    let to = |v: f32| (v * 255.0).round() as u32;
-    COLORREF(to(c.0) | (to(c.1) << 8) | (to(c.2) << 16))
-}
-
-/// 名前の入力欄で押された Enter / Esc を、ダイアログの保存・キャンセルとして親へ回す。
-unsafe extern "system" fn edit_keys(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    parent: usize,
-) -> LRESULT {
-    let key = wparam.0 as u16;
-    let is_action = key == VK_RETURN.0 || key == VK_ESCAPE.0;
-    // SAFETY: 親ウィンドウへの転送と既定処理
-    unsafe {
-        match msg {
-            WM_KEYDOWN if is_action => {
-                let _ = PostMessageW(Some(HWND(parent as *mut _)), WM_KEYDOWN, wparam, LPARAM(0));
-                LRESULT(0)
-            }
-            // 対応する WM_CHAR ('\r' と Esc) は捨てて、警告音を鳴らさない
-            WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B => LRESULT(0),
-            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
-        }
     }
 }

@@ -63,7 +63,6 @@ static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// ウィンドウスレッドだけが触る状態。
 struct TrayState {
     tooltip: Vec<u16>,
-    labels: Vec<Vec<u16>>,
     icon: HICON,
     taskbar_created: u32,
 }
@@ -129,7 +128,6 @@ fn run(modifiers: u32, vk: u32, ready: mpsc::Sender<bool>) {
         STATE.with(|s| {
             *s.borrow_mut() = Some(TrayState {
                 tooltip: to_wide(TOOLTIP),
-                labels: MENU.iter().map(|(l, _)| to_wide(l)).collect(),
                 icon,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             })
@@ -225,36 +223,30 @@ unsafe fn add_tray_icon(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
 }
 
-unsafe fn show_menu(hwnd: HWND) {
-    // SAFETY: Win32 API 呼び出し。メニューは関数内で生成・破棄する
+fn show_menu(hwnd: HWND) {
+    let Some(menu) = super::menu::Popup::new() else {
+        return;
+    };
+    for (i, (label, _)) in MENU.iter().enumerate() {
+        // コマンド ID 0 は「選ばなかった」なので 1 から
+        menu.item(i + 1, label, false);
+    }
+    let mut pt = POINT::default();
+    // SAFETY: Win32 API 呼び出し
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        STATE.with(|s| {
-            if let Some(state) = s.borrow().as_ref() {
-                for (i, label) in state.labels.iter().enumerate() {
-                    let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(label.as_ptr()));
-                }
-            }
-        });
-        let _ = SetMenuDefaultItem(menu, 1, 0);
-        let mut pt = POINT::default();
+        let _ = SetMenuDefaultItem(menu.handle(), 1, 0);
         let _ = GetCursorPos(&mut pt);
         // メニュー外クリックで閉じるよう前面化が必要 (KB135788)
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
-        );
+    }
+    let cmd = menu.track(hwnd, pt, TPM_RIGHTBUTTON | TPM_NONOTIFY);
+    // SAFETY: 自分のウィンドウへの投函
+    unsafe {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        if let Some((_, event)) = (cmd.0 as usize).checked_sub(1).and_then(|i| MENU.get(i)) {
-            notify(*event);
-        }
+    }
+    drop(menu);
+    if let Some((_, event)) = cmd.checked_sub(1).and_then(|i| MENU.get(i)) {
+        notify(*event);
     }
 }
 

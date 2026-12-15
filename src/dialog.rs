@@ -6,8 +6,11 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -15,10 +18,133 @@ use windows::core::{PCWSTR, w};
 
 use crate::platform::wide::to_wide;
 use crate::platform::window;
+use crate::render::{Gfx, Rect};
 
-/// ダイアログの中身。ウィンドウメッセージを受け取り、処理したら Some を返す。
+/// ダイアログの中身。描画・大きさ・DPI・ポインターの出入りは共通の処理 ([`dispatch`]) が受け、
+/// 必要な所だけ各ダイアログのメソッドを呼ぶ。それ以外のメッセージは [`Dialog::handle`] へ渡す。
 pub trait Dialog {
+    /// 描画先と大きさ。
+    fn surface(&mut self) -> &mut Surface;
+    /// 1 フレームを描く (WM_PAINT)。
+    fn paint(&mut self);
+    /// 大きさが変わった (描画先と [`Surface`] の幅・高さは更新済み。この後で描き直す)。
+    fn on_resized(&mut self) {}
+    /// DPI が変わった (描画先は更新済み。この後で推奨の位置・大きさへ移す)。
+    fn on_dpi_changed(&mut self) {}
+    /// ポインターがウィンドウの外へ出た (この後で描き直す)。
+    fn on_mouse_leave(&mut self) {}
+    /// その他のメッセージ。処理したら Some を返す。
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT>;
+}
+
+/// ダイアログ下部の帯 (OK・キャンセルなどのボタンを置く) の高さ (DIP)。
+pub const FOOTER: f32 = 60.0;
+
+/// Direct2D で描くダイアログの描画先と、クライアント領域の大きさ (DIP)。
+pub struct Surface {
+    hwnd: HWND,
+    /// 描画先 (作れなかった時は None で、何も描かない)
+    pub gfx: Option<Gfx>,
+    pub width: f32,
+    pub height: f32,
+    /// ウィンドウ外へ出た通知 (WM_MOUSELEAVE) を要求済みか
+    tracking_leave: bool,
+}
+
+impl Surface {
+    /// `hwnd` のいまのクライアント領域の大きさで作る。
+    pub fn new(hwnd: HWND) -> Self {
+        let s = window::scale(hwnd);
+        let mut rc = RECT::default();
+        // SAFETY: 自分のウィンドウのクライアント領域の取得
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        Self {
+            hwnd,
+            gfx: Gfx::new().ok(),
+            width: (rc.right - rc.left) as f32 / s,
+            height: (rc.bottom - rc.top) as f32 / s,
+            tracking_leave: false,
+        }
+    }
+
+    /// 下部の帯の範囲。
+    pub fn footer(&self) -> Rect {
+        Rect::new(0.0, self.height - FOOTER, self.width, FOOTER)
+    }
+
+    /// 下部の帯に置く高さ `h` のボタンの上端 (帯の中で上下中央)。
+    pub fn footer_button_y(&self, h: f32) -> f32 {
+        self.height - FOOTER + (FOOTER - h) / 2.0
+    }
+
+    /// 下部の帯の地を塗る。
+    pub fn fill_footer(&self, gfx: &Gfx) {
+        gfx.fill_rect(self.footer(), crate::ui::pal().panel);
+    }
+
+    /// 描き直しを要求する。
+    pub fn invalidate(&self) {
+        // SAFETY: 再描画要求
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// ポインターがウィンドウの外へ出た時に WM_MOUSELEAVE が届くようにする (要求済みなら何もしない)。
+    pub fn track_leave(&mut self) {
+        if !self.tracking_leave {
+            self.tracking_leave = window::track_leave(self.hwnd);
+        }
+    }
+}
+
+/// ダイアログ共通のメッセージを処理し、残りを [`Dialog::handle`] へ渡す。
+fn dispatch(
+    dialog: &mut dyn Dialog,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
+        WM_PAINT => {
+            dialog.paint();
+            // SAFETY: 描画済みとして領域を確定する
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+        }
+        WM_ERASEBKGND => return Some(LRESULT(1)),
+        WM_SIZE => {
+            let (w, h) = window::client_size(lparam);
+            let s = window::scale(hwnd);
+            let surface = dialog.surface();
+            if let Some(g) = &surface.gfx {
+                g.resize(w, h);
+            }
+            surface.width = w as f32 / s;
+            surface.height = h as f32 / s;
+            dialog.on_resized();
+            dialog.surface().invalidate();
+        }
+        WM_DPICHANGED => {
+            if let Some(g) = &dialog.surface().gfx {
+                g.set_dpi((wparam.0 & 0xFFFF) as u32);
+            }
+            dialog.on_dpi_changed();
+            // SAFETY: WM_DPICHANGED の lParam
+            unsafe { window::apply_suggested_rect(hwnd, lparam) };
+        }
+        WM_MOUSELEAVE => {
+            dialog.surface().tracking_leave = false;
+            dialog.on_mouse_leave();
+            dialog.surface().invalidate();
+        }
+        _ => return dialog.handle(hwnd, msg, wparam, lparam),
+    }
+    Some(LRESULT(0))
 }
 
 const CLASS: PCWSTR = w!("LaunchPanelDialog");
@@ -121,7 +247,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
         } else if !ptr.is_null()
-            && let Some(result) = (*ptr).handle(hwnd, msg, wparam, lparam)
+            && let Some(result) = dispatch(&mut **ptr, hwnd, msg, wparam, lparam)
         {
             return result;
         }

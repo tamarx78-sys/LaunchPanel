@@ -517,20 +517,11 @@ impl Gfx {
         let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
             return;
         };
-        let text: Vec<u16> = s.encode_utf16().collect();
-        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        let Some(layout) = self.sized_layout(s, style, size, r) else {
+            return;
+        };
+        // SAFETY: 行の高さの設定と描画中のターゲットへの描画
         unsafe {
-            let Ok(layout) =
-                self.dwrite
-                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
-            else {
-                return;
-            };
-            let all = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: text.len() as u32,
-            };
-            let _ = layout.SetFontSize(size, all);
             // 行の高さを固定して、字体によらず決まった行数が収まるようにする
             let _ = layout.SetLineSpacing(
                 DWRITE_LINE_SPACING_METHOD_UNIFORM,
@@ -543,6 +534,30 @@ impl Gfx {
                 b,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+        }
+    }
+
+    /// 文字の大きさを `size` にした、`r` の大きさのテキストレイアウト。
+    fn sized_layout(
+        &self,
+        s: &str,
+        style: TextStyle,
+        size: f32,
+        r: Rect,
+    ) -> Option<IDWriteTextLayout> {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        // SAFETY: テキストレイアウトの生成と設定のみ
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
+                .ok()?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            let _ = layout.SetFontSize(size, all);
+            Some(layout)
         }
     }
 
@@ -682,22 +697,11 @@ impl Gfx {
         let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
             return;
         };
-        let text: Vec<u16> = s.encode_utf16().collect();
-        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        let Some(layout) = self.sized_layout(s, style, size, r) else {
+            return;
+        };
+        // SAFETY: 描画中のターゲットへの描画
         unsafe {
-            let Ok(layout) =
-                self.dwrite
-                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
-            else {
-                return;
-            };
-            let _ = layout.SetFontSize(
-                size,
-                DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: text.len() as u32,
-                },
-            );
             t.DrawTextLayout(
                 windows_numerics::Vector2 { X: r.x, Y: r.y },
                 &layout,
@@ -797,7 +801,7 @@ impl Gfx {
 
     /// PNG などの画像のバイト列を、乗算済み BGRA の画素にする。
     pub fn decode_image(&self, bytes: &[u8]) -> Option<Pixels> {
-        // SAFETY: WIC によるメモリ上の画像の読み込みと変換
+        // SAFETY: WIC によるメモリ上の画像の読み込み
         unsafe {
             let stream = self.wic.CreateStream().ok()?;
             stream.InitializeFromMemory(bytes).ok()?;
@@ -806,28 +810,7 @@ impl Gfx {
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
                 .ok()?;
             let frame = decoder.GetFrame(0).ok()?;
-            let converter = self.wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &frame,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeMedianCut,
-                )
-                .ok()?;
-            let (mut w, mut h) = (0u32, 0u32);
-            converter.GetSize(&mut w, &mut h).ok()?;
-            let mut data = vec![0u8; (w * h * 4) as usize];
-            converter
-                .CopyPixels(std::ptr::null(), w * 4, &mut data)
-                .ok()?;
-            Some(Pixels {
-                width: w as i32,
-                height: h as i32,
-                data,
-            })
+            crate::backdrop::read_pixels(&crate::backdrop::to_pbgra(&self.wic, &frame)?)
         }
     }
 
@@ -1012,21 +995,9 @@ impl Gfx {
     pub fn load_image(&self, path: &str) -> Option<ID2D1Bitmap> {
         let t = self.target.as_ref()?;
         let frame = crate::backdrop::open_frame(&self.wic, path)?;
-        // SAFETY: WIC による形式変換とビットマップ化
-        unsafe {
-            let converter = self.wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &frame,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeMedianCut,
-                )
-                .ok()?;
-            t.CreateBitmapFromWicBitmap(&converter, None).ok()
-        }
+        let converter = crate::backdrop::to_pbgra(&self.wic, &frame)?;
+        // SAFETY: 変換済みの画像からのビットマップ化
+        unsafe { t.CreateBitmapFromWicBitmap(&converter, None).ok() }
     }
 }
 

@@ -23,6 +23,15 @@ pub const DEFAULT_SHADOW_OPACITY: i32 = 40;
 pub const SETTINGS_VERSION: u32 = 3;
 /// ボタンの色の数 (標準 + グループの色)。アイテムの `color` は 0 (標準) ～ この値 - 1
 pub const BUTTON_COLORS: usize = 6;
+
+/// ボタンの色番号の表示名 (0 = 標準、1～ = 色 1～)。
+pub fn color_label(index: usize) -> String {
+    if index == 0 {
+        "標準".into()
+    } else {
+        format!("色 {index}")
+    }
+}
 /// グループの色 (色 1～5) の既定値。既定の文字色 (明るい灰色) が読める中間の明るさの青・緑・赤・紫・黄土
 pub const DEFAULT_GROUP_COLORS: [Rgb; BUTTON_COLORS - 1] = [
     Rgb(52, 92, 150),

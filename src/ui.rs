@@ -198,37 +198,37 @@ pub fn swatch(gfx: &Gfx, r: Rect, color: Color, st: State) {
     gfx.fill_round(r.inset(2.0, 2.0), rad(4.5), color);
 }
 
+/// アイテムボタンに描く内容。横長・正方形とスキンごとの描き方で共通。
+#[derive(Clone, Copy)]
+pub struct ItemFace<'a> {
+    pub name: &'a str,
+    pub icon: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    pub settings: &'a crate::config::ItemButtonSettings,
+    /// ボタンの色番号 (0 = 標準、1～5 = グループの色)
+    pub color: usize,
+    pub hovered: bool,
+    pub opacity: f32,
+}
+
 /// アイテムボタン (アイコンと名前)。メインウィンドウと設定画面のプレビューで共通。
-/// `color` はボタンの色番号 (0 = 標準、1～5 = グループの色)。描き方はスキンによる。
-#[allow(clippy::too_many_arguments)]
-pub fn item_button(
-    gfx: &Gfx,
-    r: Rect,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
-    hovered: bool,
-    opacity: f32,
-) {
+/// 描き方はスキンによる。
+pub fn item_button(gfx: &Gfx, r: Rect, f: &ItemFace) {
     match pal().style {
-        Style::Modern => item_button_modern(gfx, r, name, icon, s, color, hovered, opacity),
-        Style::Terminal => item_button_terminal(gfx, r, name, icon, s, color, hovered, opacity),
-        Style::HiFi => item_button_hifi(gfx, r, name, icon, s, color, hovered, opacity),
+        Style::Modern => item_button_modern(gfx, r, f),
+        Style::Terminal => item_button_terminal(gfx, r, f),
+        Style::HiFi => item_button_hifi(gfx, r, f),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn item_button_modern(
-    gfx: &Gfx,
-    r: Rect,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
-    hovered: bool,
-    opacity: f32,
-) {
+fn item_button_modern(gfx: &Gfx, r: Rect, f: &ItemFace) {
+    let ItemFace {
+        name,
+        icon,
+        settings: s,
+        color,
+        hovered,
+        opacity,
+    } = *f;
     let p = pal();
     const ICON: f32 = 20.0;
     let bg = s.color(color);
@@ -270,46 +270,23 @@ fn item_button_modern(
 /// 端末風のアイテムボタン。設定のボタンの色・透過率は使わず、スキンの配色で描く。
 /// 枠線で囲み、強調 (ポインターを重ねた時) は端末の選択のように地と文字を反転する。
 /// グループの色はボタン左端の帯で示す。
-#[allow(clippy::too_many_arguments)]
-fn item_button_terminal(
-    gfx: &Gfx,
-    r: Rect,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
-    hovered: bool,
-    opacity: f32,
-) {
+fn item_button_terminal(gfx: &Gfx, r: Rect, f: &ItemFace) {
+    let ItemFace {
+        name,
+        icon,
+        settings: s,
+        color,
+        hovered,
+        opacity,
+    } = *f;
     const ICON: f32 = 20.0;
     let p = pal();
     let fade = |c: Color| c.with_alpha(c.3 * opacity);
-    if hovered {
-        gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
-    } else {
-        gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
-        gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
-    }
-    gfx.stroke_round(
-        r,
-        0.0,
-        fade(if hovered { p.accent_hover } else { p.border }),
-        1.0,
-    );
-    if (1..crate::config::BUTTON_COLORS).contains(&color) {
-        let g = s.color(color);
-        gfx.fill_rect(
-            Rect::new(r.x + 1.0, r.y + 1.0, 4.0, (r.h - 2.0).max(0.0)),
-            fade(Color::rgba(g.0, g.1, g.2, 255)),
-        );
-    }
+    let band = Rect::new(r.x + 1.0, r.y + 1.0, 4.0, (r.h - 2.0).max(0.0));
+    terminal_ground(gfx, r, band, group_color(s, color), hovered, opacity);
     if let Some(b) = icon {
         let ir = Rect::new(r.x + 10.0, r.y + (r.h - ICON) / 2.0, ICON, ICON);
-        if hovered {
-            // 反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く
-            gfx.fill_rect(ir.inset(-2.0, -2.0), fade(p.on_accent));
-        }
-        gfx.bitmap(b, ir, opacity);
+        terminal_icon(gfx, b, ir, hovered, opacity);
     }
     let style = if s.bold_text {
         TextStyle::ItemBold
@@ -326,21 +303,19 @@ fn item_button_terminal(
 
 /// 正方形のアイテムボタン (上部中央にアイコン、下部中央に最大 2 行の名前)。
 /// 色・強調の決まりは横長の [`item_button`] と同じで、配置だけが違う。
-#[allow(clippy::too_many_arguments)]
-pub fn item_tile(
-    gfx: &Gfx,
-    r: Rect,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
-    hovered: bool,
-    opacity: f32,
-) {
+pub fn item_tile(gfx: &Gfx, r: Rect, f: &ItemFace) {
+    let ItemFace {
+        name,
+        icon,
+        settings: s,
+        color,
+        hovered,
+        opacity,
+    } = *f;
     let p = pal();
     let parts = crate::layout::tile_parts(r.w, r.h);
     if p.style == Style::HiFi {
-        return item_tile_hifi(gfx, r, &parts, name, icon, s, color, hovered, opacity);
+        return item_tile_hifi(gfx, r, &parts, f);
     }
     let terminal = p.style == Style::Terminal;
     let fade = |c: Color| c.with_alpha(c.3 * opacity);
@@ -353,26 +328,9 @@ pub fn item_tile(
 
     // 地
     if terminal {
-        if hovered {
-            gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
-        } else {
-            gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
-            gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
-        }
-        gfx.stroke_round(
-            r,
-            0.0,
-            fade(if hovered { p.accent_hover } else { p.border }),
-            1.0,
-        );
         // グループの色は上端の帯で示す
-        if (1..crate::config::BUTTON_COLORS).contains(&color) {
-            let g = s.color(color);
-            gfx.fill_rect(
-                Rect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), 4.0),
-                fade(Color::rgba(g.0, g.1, g.2, 255)),
-            );
-        }
+        let band = Rect::new(r.x + 1.0, r.y + 1.0, (r.w - 2.0).max(0.0), 4.0);
+        terminal_ground(gfx, r, band, group_color(s, color), hovered, opacity);
     } else {
         let bg = s.color(color);
         gfx.fill_round(
@@ -386,11 +344,11 @@ pub fn item_tile(
     if let Some(b) = icon {
         let (ix, iy, size) = parts.icon;
         let ir = Rect::new(r.x + ix, r.y + iy, size, size);
-        if terminal && hovered {
-            // 反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く
-            gfx.fill_rect(ir.inset(-2.0, -2.0), fade(p.on_accent));
+        if terminal {
+            terminal_icon(gfx, b, ir, hovered, opacity);
+        } else {
+            gfx.bitmap(b, ir, opacity);
         }
-        gfx.bitmap(b, ir, opacity);
     }
 
     // 名前
@@ -418,28 +376,73 @@ pub fn item_tile(
     }
 }
 
-/// Hi-Fi スキンのグループの色 (標準の色では None)。キーの中を薄く染める。
-fn hifi_group(s: &crate::config::ItemButtonSettings, color: usize) -> Option<Color> {
+/// グループの色 (標準の色では None)。端末風では帯、Hi-Fi ではキーの中の染めに使う。
+fn group_color(s: &crate::config::ItemButtonSettings, color: usize) -> Option<Color> {
     (1..crate::config::BUTTON_COLORS).contains(&color).then(|| {
         let g = s.color(color);
         Color::rgba(g.0, g.1, g.2, 255)
     })
 }
 
-/// Hi-Fi スキンの横長のボタン: アクリルのキーに、左のアイコンと名前 (暖かい白、影付き)。
-#[allow(clippy::too_many_arguments)]
-fn item_button_hifi(
+/// 端末風のボタンの地: 半透明の地を枠線で囲み、強調時は端末の選択のように地を反転する。
+/// グループの色は `band` の帯で示す。横長・正方形のボタンで共通。
+fn terminal_ground(
     gfx: &Gfx,
     r: Rect,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
+    band: Rect,
+    group: Option<Color>,
     hovered: bool,
     opacity: f32,
 ) {
+    let p = pal();
+    let fade = |c: Color| c.with_alpha(c.3 * opacity);
+    if hovered {
+        gfx.fill_rect(r, fade(p.accent.with_alpha(0.92)));
+    } else {
+        gfx.fill_rect(r, fade(p.bg.with_alpha(0.55)));
+        gfx.fill_rect(r, fade(p.accent.with_alpha(0.05)));
+    }
+    gfx.stroke_round(
+        r,
+        0.0,
+        fade(if hovered { p.accent_hover } else { p.border }),
+        1.0,
+    );
+    if let Some(g) = group {
+        gfx.fill_rect(band, fade(g));
+    }
+}
+
+/// 端末風のアイコン。強調で反転した地の上でも単色のアイコンが埋もれないよう、暗い台を敷く。
+fn terminal_icon(
+    gfx: &Gfx,
+    b: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap,
+    ir: Rect,
+    hovered: bool,
+    opacity: f32,
+) {
+    if hovered {
+        let p = pal();
+        gfx.fill_rect(
+            ir.inset(-2.0, -2.0),
+            p.on_accent.with_alpha(p.on_accent.3 * opacity),
+        );
+    }
+    gfx.bitmap(b, ir, opacity);
+}
+
+/// Hi-Fi スキンの横長のボタン: アクリルのキーに、左のアイコンと名前 (暖かい白、影付き)。
+fn item_button_hifi(gfx: &Gfx, r: Rect, f: &ItemFace) {
+    let ItemFace {
+        name,
+        icon,
+        settings: s,
+        color,
+        hovered,
+        opacity,
+    } = *f;
     const ICON: f32 = 20.0;
-    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+    crate::hifi::key(gfx, r, hovered, group_color(s, color), opacity);
     if let Some(b) = icon {
         gfx.bitmap(
             b,
@@ -463,19 +466,16 @@ fn item_button_hifi(
 }
 
 /// Hi-Fi スキンの正方形のボタン: アクリルのキーに、上のアイコンと下の名前。
-#[allow(clippy::too_many_arguments)]
-fn item_tile_hifi(
-    gfx: &Gfx,
-    r: Rect,
-    parts: &crate::layout::TileParts,
-    name: &str,
-    icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    s: &crate::config::ItemButtonSettings,
-    color: usize,
-    hovered: bool,
-    opacity: f32,
-) {
-    crate::hifi::key(gfx, r, hovered, hifi_group(s, color), opacity);
+fn item_tile_hifi(gfx: &Gfx, r: Rect, parts: &crate::layout::TileParts, f: &ItemFace) {
+    let ItemFace {
+        name,
+        icon,
+        settings: s,
+        color,
+        hovered,
+        opacity,
+    } = *f;
+    crate::hifi::key(gfx, r, hovered, group_color(s, color), opacity);
     if let Some(b) = icon {
         let (ix, iy, size) = parts.icon;
         gfx.bitmap(b, Rect::new(r.x + ix, r.y + iy, size, size), opacity);

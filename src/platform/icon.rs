@@ -35,6 +35,22 @@ pub struct Pixels {
     pub data: Vec<u8>,
 }
 
+/// 上から下へ並ぶ 32bpp BGRA の画像の情報 (DIB の生成・読み出し用)。
+pub fn bgra_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // 負値でトップダウン
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 pub fn load(path: &str, size: i32) -> Option<Pixels> {
     let target = resolve(path)?;
     let wide = to_wide(&target);
@@ -186,18 +202,7 @@ unsafe fn extract_pixels(bitmap: HBITMAP) -> Option<Pixels> {
             return None;
         }
 
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // 負値でトップダウン
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut info = bgra_info(width, height);
         let mut data = vec![0u8; (width * height * 4) as usize];
         let dc = CreateCompatibleDC(None);
         let lines = GetDIBits(
