@@ -517,20 +517,11 @@ impl Gfx {
         let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
             return;
         };
-        let text: Vec<u16> = s.encode_utf16().collect();
-        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        let Some(layout) = self.sized_layout(s, style, size, r) else {
+            return;
+        };
+        // SAFETY: 行の高さの設定と描画中のターゲットへの描画
         unsafe {
-            let Ok(layout) =
-                self.dwrite
-                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
-            else {
-                return;
-            };
-            let all = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: text.len() as u32,
-            };
-            let _ = layout.SetFontSize(size, all);
             // 行の高さを固定して、字体によらず決まった行数が収まるようにする
             let _ = layout.SetLineSpacing(
                 DWRITE_LINE_SPACING_METHOD_UNIFORM,
@@ -543,6 +534,30 @@ impl Gfx {
                 b,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+        }
+    }
+
+    /// 文字の大きさを `size` にした、`r` の大きさのテキストレイアウト。
+    fn sized_layout(
+        &self,
+        s: &str,
+        style: TextStyle,
+        size: f32,
+        r: Rect,
+    ) -> Option<IDWriteTextLayout> {
+        let text: Vec<u16> = s.encode_utf16().collect();
+        // SAFETY: テキストレイアウトの生成と設定のみ
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
+                .ok()?;
+            let all = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: text.len() as u32,
+            };
+            let _ = layout.SetFontSize(size, all);
+            Some(layout)
         }
     }
 
@@ -682,22 +697,11 @@ impl Gfx {
         let (Some(t), Some(b)) = (&self.target, self.brush(color)) else {
             return;
         };
-        let text: Vec<u16> = s.encode_utf16().collect();
-        // SAFETY: テキストレイアウトの生成と描画中のターゲットへの描画
+        let Some(layout) = self.sized_layout(s, style, size, r) else {
+            return;
+        };
+        // SAFETY: 描画中のターゲットへの描画
         unsafe {
-            let Ok(layout) =
-                self.dwrite
-                    .CreateTextLayout(&text, self.format(style), r.w.max(1.0), r.h.max(1.0))
-            else {
-                return;
-            };
-            let _ = layout.SetFontSize(
-                size,
-                DWRITE_TEXT_RANGE {
-                    startPosition: 0,
-                    length: text.len() as u32,
-                },
-            );
             t.DrawTextLayout(
                 windows_numerics::Vector2 { X: r.x, Y: r.y },
                 &layout,
